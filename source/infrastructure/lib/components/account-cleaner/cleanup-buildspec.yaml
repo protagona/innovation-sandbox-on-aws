@@ -105,7 +105,13 @@ phases:
             continue
           }
 
-          for BUS in $(echo "$BUSES" | jq -r '.[]'); do
+          BUS_NAMES=$(echo "$BUSES" | jq -r '.[]') || {
+            log "FAIL region=$REGION parse-event-buses"
+            FAILURES=$((FAILURES + 1))
+            continue
+          }
+
+          for BUS in $BUS_NAMES; do
             case "$BUS" in
               aws.partner/*) log "skip region=$REGION bus=$BUS reason=partner-bus"; SKIPPED=$((SKIPPED + 1)); continue ;;
             esac
@@ -117,6 +123,12 @@ phases:
             }
 
             # One tab-separated row per rule: name, ManagedBy ("-" when absent).
+            RULE_ROWS=$(echo "$RULES" | jq -r '.Rules[] | [.Name, (.ManagedBy // "-")] | @tsv') || {
+              log "FAIL region=$REGION bus=$BUS parse-rules"
+              FAILURES=$((FAILURES + 1))
+              continue
+            }
+
             while IFS=$'\t' read -r RULE MANAGED_BY; do
               [ -n "$RULE" ] || continue
 
@@ -134,7 +146,10 @@ phases:
                 log "FAIL region=$REGION bus=$BUS rule=$RULE list-targets-by-rule"
                 FAILURES=$((FAILURES + 1)); continue
               }
-              COUNT=$(echo "$TARGET_IDS" | jq 'length')
+              COUNT=$(echo "$TARGET_IDS" | jq 'length') || {
+                log "FAIL region=$REGION bus=$BUS rule=$RULE parse-targets"
+                FAILURES=$((FAILURES + 1)); continue
+              }
               if [ "$COUNT" -eq 0 ]; then
                 log "ok region=$REGION bus=$BUS rule=$RULE targets=0"
                 continue
@@ -145,23 +160,37 @@ phases:
                 WOULD_REMOVE=$((WOULD_REMOVE + COUNT)); continue
               fi
 
-              # remove-targets accepts at most 10 ids per call.
+              # remove-targets accepts at most 10 ids per call. Slicing with range works on
+              # every jq version; _nwise is missing from the jq in the cleaner image.
+              BATCHES=$(echo "$TARGET_IDS" | jq -c '[range(0; length; 10) as $i | .[$i:$i+10]] | .[]') || {
+                log "FAIL region=$REGION bus=$BUS rule=$RULE batch-targets"
+                FAILURES=$((FAILURES + 1)); continue
+              }
+              if [ -z "$BATCHES" ]; then
+                log "FAIL region=$REGION bus=$BUS rule=$RULE no-batches targets=$COUNT"
+                FAILURES=$((FAILURES + 1)); continue
+              fi
+
               while read -r BATCH; do
                 RESULT=$(awsq events remove-targets --event-bus-name "$BUS" --rule "$RULE" \
                   --ids $(echo "$BATCH" | jq -r '.[]') --output json) || {
                   log "FAIL region=$REGION bus=$BUS rule=$RULE remove-targets"
                   FAILURES=$((FAILURES + 1)); continue
                 }
-                FAILED=$(echo "$RESULT" | jq '.FailedEntryCount // 0')
+                FAILED=$(echo "$RESULT" | jq '.FailedEntryCount // 0') || {
+                  log "FAIL region=$REGION bus=$BUS rule=$RULE parse-remove-result"
+                  FAILURES=$((FAILURES + 1)); continue
+                }
                 if [ "$FAILED" -gt 0 ]; then
                   log "FAIL region=$REGION bus=$BUS rule=$RULE failed-entries=$FAILED"
                   FAILURES=$((FAILURES + 1))
                 else
-                  REMOVED=$((REMOVED + $(echo "$BATCH" | jq 'length')))
-                  log "removed region=$REGION bus=$BUS rule=$RULE targets=$(echo "$BATCH" | jq 'length')"
+                  N=$(echo "$BATCH" | jq 'length')
+                  REMOVED=$((REMOVED + N))
+                  log "removed region=$REGION bus=$BUS rule=$RULE targets=$N"
                 fi
-              done < <(echo "$TARGET_IDS" | jq -c '[_nwise(10)] | .[]')
-            done < <(echo "$RULES" | jq -r '.Rules[] | [.Name, (.ManagedBy // "-")] | @tsv')
+              done <<< "$BATCHES"
+            done <<< "$RULE_ROWS"
           done
         done
 
