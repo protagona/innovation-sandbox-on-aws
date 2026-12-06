@@ -28,7 +28,7 @@ phases:
       - aws configure set aws_secret_access_key $(echo $SANDBOX_ACCOUNT_ROLE_CREDS | jq -r .Credentials.SecretAccessKey) --profile cleanup
       - aws configure set aws_session_token $(echo $SANDBOX_ACCOUNT_ROLE_CREDS | jq -r .Credentials.SessionToken) --profile cleanup
 
-      - echo ------------------------ Removing EventBridge rule targets (pre-nuke) ------------------------
+      - echo ------------------------ Removing EventBridge rule targets - pre-nuke ------------------------
       # aws-nuke cannot delete EventBridge rules that still have targets. This removes the targets only;
       # aws-nuke still deletes the rules. Failures are logged and never stop the nuke passes below.
       - |
