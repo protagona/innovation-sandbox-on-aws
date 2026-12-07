@@ -3,7 +3,6 @@ phases:
   build:
     commands:
       - echo =================================== Cleaning up AWS account $CLEANUP_ACCOUNT_ID ===================================
-      - echo StateMachineExecutionId=$STATE_MACHINE_EXECUTION_ID
       - echo ----------------------------- Retrieving nuke config file from AWS AppConfig ------------------------------
       - |
         export APPCONFIG_TOKEN=$(aws appconfigdata start-configuration-session --application-identifier $APPCONFIG_APPLICATION_ID \
@@ -11,15 +10,12 @@ phases:
         --configuration-profile-identifier $APPCONFIG_NUKE_CONFIG_CONFIGURATION_PROFILE_ID \
         --query InitialConfigurationToken --output text)
       - aws appconfigdata get-latest-configuration --configuration-token $APPCONFIG_TOKEN nuke-config.yaml
-      - echo ------------------------------ Ingesting cleanup config into nuke config file -----------------------------
-      - sed -i s/%HUB_ACCOUNT_ID%/${HUB_ACCOUNT_ID}/g nuke-config.yaml
-      - sed -i s/%CLEANUP_ACCOUNT_ID%/${CLEANUP_ACCOUNT_ID}/g nuke-config.yaml
-      - sed -i s/%CLEANUP_ROLE_NAME%/${CLEANUP_ROLE_NAME}/g nuke-config.yaml
-      - REGIONS_STR=$(aws ssm get-parameter --name $ACCOUNT_POOL_CONFIG_PARAM_ARN --query 'Parameter.Value' --output text | jq -r '.isbManagedRegions')
-      - REGION_ARRAY=$(echo $REGIONS_STR | tr ',' '\n')
-      - for REGION in $REGION_ARRAY; do sed -i  "s/^regions:\s*$/regions:\n  - ${REGION}/" nuke-config.yaml; done
+      - echo ------------------------------ Preparing nuke config file -----------------------------
+      - ISB_MANAGED_REGIONS=$(aws ssm get-parameter --name $ACCOUNT_POOL_CONFIG_PARAM_ARN --query 'Parameter.Value' --output text | jq -r '.isbManagedRegions')
+      # Substitutes placeholders, then structurally merges the ISB-required entries
+      # (shipped in this image) and the managed regions. See isb-prepare-nuke-config.sh.
+      - isb-prepare-nuke-config --config nuke-config.yaml --account-id $CLEANUP_ACCOUNT_ID --hub-account-id $HUB_ACCOUNT_ID --role-name $CLEANUP_ROLE_NAME --regions $ISB_MANAGED_REGIONS
       - cat nuke-config.yaml
-
       - echo ------------------------ Assuming IAM role $INTERMEDIATE_ROLE_ARN ------------------------
       - export INTERMEDIATE_ROLE_CREDS=$(aws sts assume-role --role-arn $INTERMEDIATE_ROLE_ARN --role-session-name AccountCleanup)
       - aws configure set aws_access_key_id $(echo $INTERMEDIATE_ROLE_CREDS | jq -r .Credentials.AccessKeyId) --profile intermediate-role
@@ -32,5 +28,178 @@ phases:
       - aws configure set aws_secret_access_key $(echo $SANDBOX_ACCOUNT_ROLE_CREDS | jq -r .Credentials.SecretAccessKey) --profile cleanup
       - aws configure set aws_session_token $(echo $SANDBOX_ACCOUNT_ROLE_CREDS | jq -r .Credentials.SessionToken) --profile cleanup
 
-      - echo ------------------------ Running AWS Nuke ------------------------
+      - echo ------------------------ Removing EventBridge rule targets - pre-nuke ------------------------
+      # aws-nuke cannot delete EventBridge rules that still have targets. This removes the targets only;
+      # aws-nuke still deletes the rules. Failures are logged and never stop the nuke passes below.
+      - |
+        cat > /tmp/isb-remove-eventbridge-targets.sh <<'ISB_SCRIPT_EOF'
+        #!/bin/bash
+        #
+        # Pre-nuke step: removes the targets from EventBridge rules in a sandbox account so
+        # that aws-nuke's CloudWatchEventsRule deletion stops failing with
+        # "Rule can't be deleted since it has targets". The rules themselves are NOT deleted
+        # here; aws-nuke still owns that, so its filters and logging stay in charge.
+        #
+        # Dry run by default: lists what would change and changes nothing. Pass --apply to
+        # remove targets.
+        #
+        # Rules this step deliberately does not touch (each is logged as "skip"):
+        #   - AWS-managed rules (the rule has a ManagedBy value)
+        #   - Control Tower rules (aws-controltower-*, *AWSControlTower*): the sandbox
+        #     cleanup role is denied events:ListTargetsByRule on them
+        #   - Security Incident Response rules SIRGuardDutyRule and SIRSecurityHubRule
+        #   - partner event buses (aws.partner/*)
+        #
+        # Exit status: 0 when every targeted rule was handled (or in dry run); 1 when any
+        # list/remove call failed. A failure on one rule never stops the remaining rules.
+        # The cleanup buildspec should run this as `... || true` so a failure here cannot
+        # block the nuke passes that follow.
+        #
+        # Usage:
+        #   isb-remove-eventbridge-targets --regions <comma-separated> [--profile <name>] [--apply]
+        set -uo pipefail
+
+        REGIONS=""
+        PROFILE_ARGS=()
+        APPLY=false
+
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --regions) REGIONS="$2"; shift 2 ;;
+            --profile) PROFILE_ARGS=(--profile "$2"); shift 2 ;;
+            --apply) APPLY=true; shift ;;
+            *) echo "isb-remove-eventbridge-targets: unknown argument '$1'" >&2; exit 2 ;;
+          esac
+        done
+
+        [ -n "$REGIONS" ] || {
+          echo "isb-remove-eventbridge-targets: missing required argument --regions" >&2
+          exit 2
+        }
+
+        if $APPLY; then MODE="apply"; else MODE="dry-run"; fi
+        FAILURES=0
+        REMOVED=0
+        WOULD_REMOVE=0
+        SKIPPED=0
+
+        log() { echo "isb-remove-eventbridge-targets: $*"; }
+
+        is_protected_rule() {
+          case "$1" in
+            aws-controltower-* | *AWSControlTower* | SIRGuardDutyRule | SIRSecurityHubRule) return 0 ;;
+            *) return 1 ;;
+          esac
+        }
+
+        log "mode=$MODE regions=$REGIONS"
+
+        for REGION in $(echo "$REGIONS" | tr ',' ' '); do
+          [ -n "$REGION" ] || continue
+          # stdin is closed for every call so aws cannot consume the loops' input
+          awsq() { aws "${PROFILE_ARGS[@]}" --region "$REGION" "$@" </dev/null; }
+
+          BUSES=$(awsq events list-event-buses --query 'EventBuses[].Name' --output json) || {
+            log "FAIL region=$REGION list-event-buses"
+            FAILURES=$((FAILURES + 1))
+            continue
+          }
+
+          BUS_NAMES=$(echo "$BUSES" | jq -r '.[]') || {
+            log "FAIL region=$REGION parse-event-buses"
+            FAILURES=$((FAILURES + 1))
+            continue
+          }
+
+          for BUS in $BUS_NAMES; do
+            case "$BUS" in
+              aws.partner/*) log "skip region=$REGION bus=$BUS reason=partner-bus"; SKIPPED=$((SKIPPED + 1)); continue ;;
+            esac
+
+            RULES=$(awsq events list-rules --event-bus-name "$BUS" --output json) || {
+              log "FAIL region=$REGION bus=$BUS list-rules"
+              FAILURES=$((FAILURES + 1))
+              continue
+            }
+
+            # One tab-separated row per rule: name, ManagedBy ("-" when absent).
+            RULE_ROWS=$(echo "$RULES" | jq -r '.Rules[] | [.Name, (.ManagedBy // "-")] | @tsv') || {
+              log "FAIL region=$REGION bus=$BUS parse-rules"
+              FAILURES=$((FAILURES + 1))
+              continue
+            }
+
+            while IFS=$'\t' read -r RULE MANAGED_BY; do
+              [ -n "$RULE" ] || continue
+
+              if [ "$MANAGED_BY" != "-" ]; then
+                log "skip region=$REGION bus=$BUS rule=$RULE reason=aws-managed($MANAGED_BY)"
+                SKIPPED=$((SKIPPED + 1)); continue
+              fi
+              if is_protected_rule "$RULE"; then
+                log "skip region=$REGION bus=$BUS rule=$RULE reason=protected"
+                SKIPPED=$((SKIPPED + 1)); continue
+              fi
+
+              TARGET_IDS=$(awsq events list-targets-by-rule --event-bus-name "$BUS" --rule "$RULE" \
+                --query 'Targets[].Id' --output json) || {
+                log "FAIL region=$REGION bus=$BUS rule=$RULE list-targets-by-rule"
+                FAILURES=$((FAILURES + 1)); continue
+              }
+              COUNT=$(echo "$TARGET_IDS" | jq 'length') || {
+                log "FAIL region=$REGION bus=$BUS rule=$RULE parse-targets"
+                FAILURES=$((FAILURES + 1)); continue
+              }
+              if [ "$COUNT" -eq 0 ]; then
+                log "ok region=$REGION bus=$BUS rule=$RULE targets=0"
+                continue
+              fi
+
+              if ! $APPLY; then
+                log "would-remove region=$REGION bus=$BUS rule=$RULE targets=$COUNT"
+                WOULD_REMOVE=$((WOULD_REMOVE + COUNT)); continue
+              fi
+
+              # remove-targets accepts at most 10 ids per call. Slicing with range works on
+              # every jq version; _nwise is missing from the jq in the cleaner image.
+              BATCHES=$(echo "$TARGET_IDS" | jq -c '[range(0; length; 10) as $i | .[$i:$i+10]] | .[]') || {
+                log "FAIL region=$REGION bus=$BUS rule=$RULE batch-targets"
+                FAILURES=$((FAILURES + 1)); continue
+              }
+              if [ -z "$BATCHES" ]; then
+                log "FAIL region=$REGION bus=$BUS rule=$RULE no-batches targets=$COUNT"
+                FAILURES=$((FAILURES + 1)); continue
+              fi
+
+              while read -r BATCH; do
+                RESULT=$(awsq events remove-targets --event-bus-name "$BUS" --rule "$RULE" \
+                  --ids $(echo "$BATCH" | jq -r '.[]') --output json) || {
+                  log "FAIL region=$REGION bus=$BUS rule=$RULE remove-targets"
+                  FAILURES=$((FAILURES + 1)); continue
+                }
+                FAILED=$(echo "$RESULT" | jq '.FailedEntryCount // 0') || {
+                  log "FAIL region=$REGION bus=$BUS rule=$RULE parse-remove-result"
+                  FAILURES=$((FAILURES + 1)); continue
+                }
+                if [ "$FAILED" -gt 0 ]; then
+                  log "FAIL region=$REGION bus=$BUS rule=$RULE failed-entries=$FAILED"
+                  FAILURES=$((FAILURES + 1))
+                else
+                  N=$(echo "$BATCH" | jq 'length')
+                  REMOVED=$((REMOVED + N))
+                  log "removed region=$REGION bus=$BUS rule=$RULE targets=$N"
+                fi
+              done <<< "$BATCHES"
+            done <<< "$RULE_ROWS"
+          done
+        done
+
+        log "summary mode=$MODE removed=$REMOVED would-remove=$WOULD_REMOVE skipped=$SKIPPED failures=$FAILURES"
+        [ "$FAILURES" -eq 0 ]
+        ISB_SCRIPT_EOF
+      - bash /tmp/isb-remove-eventbridge-targets.sh --regions "$ISB_MANAGED_REGIONS" --profile cleanup --apply || true
+
+      - echo ------------------------ Pass 1 - Running AWS Nuke to delete CloudFormation stacks first ------------------------
+      - aws-nuke nuke -c nuke-config.yaml --include CloudFormationStack --no-dry-run --no-alias-check --force --profile cleanup --log-format=json || true
+      - echo ------------------------ Pass 2 - Running full AWS Nuke cleanup ------------------------
       - aws-nuke nuke -c nuke-config.yaml --no-dry-run --no-alias-check --force --profile cleanup --log-format=json
