@@ -47,6 +47,12 @@ phases:
         [ -n "$PRIVATE_ECR_REPO" ] && echo "PRIVATE_ECR_REPO=$PRIVATE_ECR_REPO" >> .env
         [ -n "$PRIVATE_ECR_REPO_REGION" ] && echo "PRIVATE_ECR_REPO_REGION=$PRIVATE_ECR_REPO_REGION" >> .env
 
+        # One CLI profile per target account. The CDK CLI and SDK renew the assumed role
+        # themselves, so a long deploy does not outlive a one-hour role-chained session.
+        echo "ORG_MANAGEMENT_ACCOUNT_PROFILE=isb-org-management" >> .env
+        echo "IDC_ACCOUNT_PROFILE=isb-identity-center" >> .env
+        echo "HUB_ACCOUNT_PROFILE=isb-hub" >> .env
+
         echo "Generated .env file contents:"
         cat .env
         echo "Testing .env file..."
@@ -55,97 +61,46 @@ phases:
       - npm run build
   build:
     commands:
-      # Deploy Account Pool Stack (Root Account)
       - |
         echo "=========================================="
-        echo "Assuming CDK deployment role for Account Pool Stack"
+        echo "Configuring deployment profiles"
         echo "=========================================="
-        # ORG_MGT_ACCOUNT_ID and AWS_REGION should be set by CodeBuild project
-        ORG_MGT_ACCOUNT_DEPLOY_ROLE_ARN="arn:aws:iam::${ORG_MGT_ACCOUNT_ID}:role/innovation-sandbox-pipeline-deployment-role"
-        echo "Assuming CDK deployment role: ${ORG_MGT_ACCOUNT_DEPLOY_ROLE_ARN}"
-        ORG_MGT_ACCOUNT_CREDS=$(aws sts assume-role \
-          --role-arn "${ORG_MGT_ACCOUNT_DEPLOY_ROLE_ARN}" \
-          --role-session-name "CodeBuild-Deploy-AccountPool-$(date +%s)")
-        export AWS_ACCESS_KEY_ID=$(echo $ORG_MGT_ACCOUNT_CREDS | jq -r '.Credentials.AccessKeyId')
-        export AWS_SECRET_ACCESS_KEY=$(echo $ORG_MGT_ACCOUNT_CREDS | jq -r '.Credentials.SecretAccessKey')
-        export AWS_SESSION_TOKEN=$(echo $ORG_MGT_ACCOUNT_CREDS | jq -r '.Credentials.SessionToken')
-        export AWS_DEFAULT_REGION="${AWS_REGION}"
-        aws sts get-caller-identity
+        for entry in "isb-org-management:${ORG_MGT_ACCOUNT_ID}" "isb-identity-center:${IDC_ACCOUNT_ID}" "isb-hub:${HUB_ACCOUNT_ID}"; do
+          profile="${entry%%:*}"
+          account="${entry#*:}"
+          aws configure set role_arn "arn:aws:iam::${account}:role/innovation-sandbox-pipeline-deployment-role" --profile "$profile"
+          aws configure set credential_source EcsContainer --profile "$profile"
+          aws configure set role_session_name "CodeBuild-Deploy-${profile}" --profile "$profile"
+          aws configure set region "${DEPLOY_REGION:-$AWS_REGION}" --profile "$profile"
+          # Stop before any deploy if a profile does not land in its intended account.
+          actual=$(aws sts get-caller-identity --profile "$profile" --query Account --output text) || exit 1
+          if [ "$actual" != "$account" ]; then
+            echo "Profile $profile resolved to the wrong account"
+            exit 1
+          fi
+          echo "Profile $profile verified"
+        done
+      # pre_build has already built the packages, so each deploy skips the rebuild.
       - |
         echo "=========================================="
         echo "Deploying Account Pool Stack"
         echo "=========================================="
-        npm run deploy:account-pool
-      # Clear AWS credentials
-      - |
-        echo "=========================================="
-        echo "Clearing AWS credentials"
-        echo "=========================================="
-        unset AWS_ACCESS_KEY_ID
-        unset AWS_SECRET_ACCESS_KEY
-        unset AWS_SESSION_TOKEN
-        unset AWS_DEFAULT_REGION
-        aws sts get-caller-identity
-      # Deploy IDC Stack (Root Account)
-      - |
-        echo "=========================================="
-        echo "Assuming CDK deployment role for IDC Stack"
-        echo "=========================================="
-        # IDC_ACCOUNT_ID and AWS_REGION should be set by CodeBuild project
-        IDC_DEPLOY_ROLE_ARN="arn:aws:iam::${IDC_ACCOUNT_ID}:role/innovation-sandbox-pipeline-deployment-role"
-        echo "Assuming CDK deployment role: ${IDC_DEPLOY_ROLE_ARN}"
-        IDC_CREDS=$(aws sts assume-role \
-          --role-arn "${IDC_DEPLOY_ROLE_ARN}" \
-          --role-session-name "CodeBuild-Deploy-IDC-$(date +%s)")
-        export AWS_ACCESS_KEY_ID=$(echo $IDC_CREDS | jq -r '.Credentials.AccessKeyId')
-        export AWS_SECRET_ACCESS_KEY=$(echo $IDC_CREDS | jq -r '.Credentials.SecretAccessKey')
-        export AWS_SESSION_TOKEN=$(echo $IDC_CREDS | jq -r '.Credentials.SessionToken')
-        export AWS_DEFAULT_REGION="${AWS_REGION}"
-        aws sts get-caller-identity
+        npm run deploy:account-pool -- --skip-build
       - |
         echo "=========================================="
         echo "Deploying IDC Stack"
         echo "=========================================="
-        npm run deploy:idc
-      # Clear AWS credentials
-      - |
-        echo "=========================================="
-        echo "Clearing AWS credentials"
-        echo "=========================================="
-        unset AWS_ACCESS_KEY_ID
-        unset AWS_SECRET_ACCESS_KEY
-        unset AWS_SESSION_TOKEN
-        unset AWS_DEFAULT_REGION
-        aws sts get-caller-identity
-      # Deploy Data Stack (Main Account)
-      - |
-        echo "=========================================="
-        echo "Assuming CDK deployment role for Data and Compute Stacks"
-        echo "=========================================="
-        # HUB_ACCOUNT_ID and AWS_REGION should be set by CodeBuild project
-        HUB_DEPLOY_ROLE_ARN="arn:aws:iam::${HUB_ACCOUNT_ID}:role/innovation-sandbox-pipeline-deployment-role"
-        echo "Assuming CDK deployment role: ${HUB_DEPLOY_ROLE_ARN}"
-        HUB_ACCOUNT_CREDS=$(aws sts assume-role \
-          --role-arn "${HUB_DEPLOY_ROLE_ARN}" \
-          --role-session-name "CodeBuild-Deploy-Data-$(date +%s)")
-        export AWS_ACCESS_KEY_ID=$(echo $HUB_ACCOUNT_CREDS | jq -r '.Credentials.AccessKeyId')
-        export AWS_SECRET_ACCESS_KEY=$(echo $HUB_ACCOUNT_CREDS | jq -r '.Credentials.SecretAccessKey')
-        export AWS_SESSION_TOKEN=$(echo $HUB_ACCOUNT_CREDS | jq -r '.Credentials.SessionToken')
-        export AWS_DEFAULT_REGION="${AWS_REGION}"
-        aws sts get-caller-identity
+        npm run deploy:idc -- --skip-build
       - |
         echo "=========================================="
         echo "Deploying Data Stack"
         echo "=========================================="
-        npm run deploy:data
-      # Deploy Compute Stack (Main Account)
+        npm run deploy:data -- --skip-build
       - |
         echo "=========================================="
         echo "Deploying Compute Stack"
         echo "=========================================="
-        # HUB_DEPLOY_ROLE_ARN should be set by CodeBuild project
-        echo "Continuing use of existing ${HUB_DEPLOY_ROLE_ARN} credentials for Compute Stack deployment..."
-        npm run deploy:compute
+        npm run deploy:compute -- --skip-build
       - echo "=========================================="
       - echo "Deployment complete!"
       - echo "=========================================="
