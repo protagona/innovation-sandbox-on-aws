@@ -1,6 +1,8 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+import "@cloudscape-design/global-styles/index.css";
+
 import React from "react";
 import ReactDOM from "react-dom/client";
 
@@ -8,7 +10,7 @@ import { App } from "@amzn/innovation-sandbox-frontend/App";
 import { configureAmplifyAuth } from "@amzn/innovation-sandbox-frontend/helpers/cognito-config";
 import { loadConfig } from "@amzn/innovation-sandbox-frontend/helpers/config";
 
-loadConfig()
+await loadConfig()
   .then((cfg) => {
     if (
       cfg.CognitoUserPoolId &&

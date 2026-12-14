@@ -14,7 +14,7 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import { DateTime } from "luxon";
 import { useEffect, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useNavigate, useParams } from "react-router";
 
 import { AccountLoginLink } from "@amzn/innovation-sandbox-frontend/components/AccountLoginLink";
 import { useAppLayoutContext } from "@amzn/innovation-sandbox-frontend/components/AppLayout/AppLayoutContext";
@@ -64,6 +64,10 @@ const EjectConfirmation = ({
         <br />
         This will permanently remove the account from the Innovation Sandbox
         account pool. The account will no longer be managed by this solution.
+        <br />
+        <br />
+        Ejecting the account does not run account cleanup. Any resources that
+        remain in the account can continue to incur charges.
         <br />
         <br />
         This action cannot be reversed. To re-add the account, you will need to

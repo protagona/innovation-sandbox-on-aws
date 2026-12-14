@@ -7,18 +7,26 @@ import {
   PutResult,
 } from "@amzn/innovation-sandbox-commons/data/common-types.js";
 import { LeaseTemplateStore } from "@amzn/innovation-sandbox-commons/data/lease-template/lease-template-store.js";
-import { LeaseStore } from "@amzn/innovation-sandbox-commons/data/lease/lease-store.js";
+import {
+  describeLifecycleTransition,
+  LeaseStore,
+} from "@amzn/innovation-sandbox-commons/data/lease/lease-store.js";
 import { PersistedLease } from "@amzn/innovation-sandbox-commons/data/lease/lease.js";
 import { SandboxAccountStore } from "@amzn/innovation-sandbox-commons/data/sandbox-account/sandbox-account-store.js";
 import { PersistedSandboxAccount } from "@amzn/innovation-sandbox-commons/data/sandbox-account/sandbox-account.js";
+import { SandboxSpacesUsageStore } from "@amzn/innovation-sandbox-commons/data/sandbox-spaces-usage/sandbox-spaces-usage-store.js";
 import { BlueprintDeploymentService } from "@amzn/innovation-sandbox-commons/isb-services/blueprint-deployment-service.js";
 import { IdcService } from "@amzn/innovation-sandbox-commons/isb-services/idc-service.js";
 import { OrganizationsTaggingService } from "@amzn/innovation-sandbox-commons/isb-services/organizations-tagging-service.js";
 import { SandboxOuService } from "@amzn/innovation-sandbox-commons/isb-services/sandbox-ou-service.js";
 import { IsbEventBridgeClient } from "@amzn/innovation-sandbox-commons/sdk-clients/event-bridge-client.js";
 import { createMockOf } from "@amzn/innovation-sandbox-commons/test/mocking/mock-utils.js";
+import {
+  nowAsIsoDatetimeString,
+  parseDatetime,
+} from "@amzn/innovation-sandbox-commons/utils/time-utils.js";
 import { Transaction } from "@amzn/innovation-sandbox-commons/utils/transactions.js";
-import { MockProxy } from "vitest-mock-extended";
+import { mock, MockProxy } from "vitest-mock-extended";
 
 export function mockedLeaseStore() {
   const mockLeaseStore: MockProxy<LeaseStore> = createMockOf(LeaseStore, {
@@ -34,6 +42,30 @@ export function mockedLeaseStore() {
       newItem: lease,
     } as PutResult<PersistedLease>;
   });
+
+  // Mirrors a committed transition: the lease with its target fields and lock.
+  mockLeaseStore.applyLifecycleTransition.mockImplementation(
+    async ({ lease, lockOwnerId, timeoutSeconds, transition }) => {
+      const { set, remove, lockIntent } =
+        describeLifecycleTransition(transition);
+      const acquiredAt = nowAsIsoDatetimeString();
+      const lock = {
+        ownerId: lockOwnerId,
+        acquiredAt,
+        expiresAt: parseDatetime(acquiredAt)
+          .plus({ seconds: timeoutSeconds })
+          .toISO()!,
+        ...(lockIntent ? { meta: { intent: lockIntent } } : {}),
+      };
+      const next: Record<string, unknown> = {
+        ...lease,
+        ...set,
+        resourceLock: lock,
+      };
+      remove.forEach((field) => delete next[field]);
+      return { lock, lease: next as PersistedLease };
+    },
+  );
 
   mockLeaseStore.findByUserEmail.mockImplementation(
     async () =>
@@ -120,4 +152,12 @@ export function mockTransaction<T>(returnValue: T): Transaction<T> {
 
 export function mockedOrganizationsTaggingService() {
   return createMockOf(OrganizationsTaggingService);
+}
+export function mockedSandboxSpacesUsageStore(): MockProxy<SandboxSpacesUsageStore> {
+  // SandboxSpacesUsageStore is a plain interface (not an abstract class), so
+  // mock<T>() from vitest-mock-extended is used instead of createMockOf.
+  const store = mock<SandboxSpacesUsageStore>();
+  store.stampLeaseTtl.mockResolvedValue(undefined);
+  store.listLeaseUserUsage.mockResolvedValue({ usage: [] });
+  return store;
 }

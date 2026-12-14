@@ -3,7 +3,6 @@
 
 import { PaginatedQueryResult } from "@amzn/innovation-sandbox-commons/data/common-types.js";
 import {
-  PersistedLease,
   PersistedMonitoredLease,
   PersistedMonitoredLeaseSchema,
 } from "@amzn/innovation-sandbox-commons/data/lease/lease.js";
@@ -24,6 +23,7 @@ import {
   mockedLeaseStore,
   mockedOrganizationsTaggingService,
   mockedOrgsService,
+  mockedSandboxSpacesUsageStore,
 } from "@amzn/innovation-sandbox-commons/test/mocking/common-mocks.js";
 import { createMockOf } from "@amzn/innovation-sandbox-commons/test/mocking/mock-utils.js";
 import {
@@ -45,6 +45,7 @@ function createMockContext() {
     eventBridgeClient: mockedIsbEventBridge(),
     blueprintStore: mockedBlueprintStore(),
     blueprintDeploymentService: mockedBlueprintDeploymentService(),
+    sandboxSpacesUsageStore: mockedSandboxSpacesUsageStore(),
     logger: createMockOf(Logger),
     tracer: new Tracer(),
     globalConfig: mockGlobalConfig(),
@@ -175,12 +176,19 @@ describe("InnovationSandbox.quarantineAccount()", () => {
       "Quarantine",
     );
 
-    expect(mockContext.leaseStore.update).toHaveBeenCalledWith({
-      ...activeLease,
-      ttl: Math.floor(currentDateTime.plus({ days: 30 }).valueOf() / 1000),
-      status: "AccountQuarantined",
-      endDate: currentDateTime.toISO(),
-    } satisfies Partial<PersistedLease>);
+    expect(
+      mockContext.leaseStore.applyLifecycleTransition,
+    ).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lease: activeLease,
+        transition: {
+          type: "TERMINATE",
+          expiredStatus: "AccountQuarantined",
+          endDate: currentDateTime.toISO(),
+          ttl: Math.floor(currentDateTime.plus({ days: 30 }).valueOf() / 1000),
+        },
+      }),
+    );
 
     expect(mockContext.eventBridgeClient.sendIsbEvent).toHaveBeenCalledWith(
       mockContext.tracer,

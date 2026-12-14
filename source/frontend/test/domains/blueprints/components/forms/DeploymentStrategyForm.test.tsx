@@ -4,7 +4,7 @@
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { FormProvider, useForm } from "react-hook-form";
-import { BrowserRouter as Router } from "react-router-dom";
+import { BrowserRouter as Router } from "react-router";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { DeploymentStrategyForm } from "@amzn/innovation-sandbox-frontend/domains/blueprints/components/forms/DeploymentStrategyForm";
@@ -76,6 +76,16 @@ describe("DeploymentStrategyForm", () => {
       expect(screen.getByText(/Concurrent deployments:/i)).toBeInTheDocument();
       expect(screen.getByText(/Failure tolerance:/i)).toBeInTheDocument();
       expect(screen.getByText(/Concurrency mode/i)).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          "Percentage of target accounts to deploy concurrently in each Region",
+        ),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          "Percentage of target accounts that can fail in each Region before deployment stops",
+        ),
+      ).toBeInTheDocument();
     });
   });
 

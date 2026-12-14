@@ -4,7 +4,7 @@
 import { ButtonDropdown, SpaceBetween } from "@cloudscape-design/components";
 import { useQueryClient } from "@tanstack/react-query";
 import { ReactNode, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 
 import { BatchActionReview } from "@amzn/innovation-sandbox-frontend/components/MultiSelectTableActionReview";
 import {
@@ -122,7 +122,7 @@ export function useBulkLeaseActions(): {
             });
             showSuccessToast(`Lease(s) ${pastTense[action]} successfully.`);
           }}
-          onError={(_error: any) => {
+          onError={() => {
             // Partial failure: some mutations may have succeeded, so invalidate
             // the cache even though the batch as a whole failed.
             queryClient.invalidateQueries({

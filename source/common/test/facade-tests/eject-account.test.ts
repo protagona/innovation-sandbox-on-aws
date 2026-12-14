@@ -3,10 +3,17 @@
 
 import { PaginatedQueryResult } from "@amzn/innovation-sandbox-commons/data/common-types.js";
 import {
+  ConcurrentDataModificationException,
+  ResourceLockConflictError,
+} from "@amzn/innovation-sandbox-commons/data/errors.js";
+import {
   PersistedMonitoredLease,
   PersistedMonitoredLeaseSchema,
 } from "@amzn/innovation-sandbox-commons/data/lease/lease.js";
-import { PersistedSandboxAccountSchema } from "@amzn/innovation-sandbox-commons/data/sandbox-account/sandbox-account.js";
+import {
+  PersistedSandboxAccount,
+  PersistedSandboxAccountSchema,
+} from "@amzn/innovation-sandbox-commons/data/sandbox-account/sandbox-account.js";
 import { InnovationSandbox } from "@amzn/innovation-sandbox-commons/innovation-sandbox.js";
 import { generateSchemaData } from "@amzn/innovation-sandbox-commons/test/generate-schema-data.js";
 import { mockGlobalConfig } from "@amzn/innovation-sandbox-commons/test/lambdas/fixtures.js";
@@ -19,6 +26,7 @@ import {
   mockedLeaseStore,
   mockedOrganizationsTaggingService,
   mockedOrgsService,
+  mockedSandboxSpacesUsageStore,
 } from "@amzn/innovation-sandbox-commons/test/mocking/common-mocks.js";
 import { createMockOf } from "@amzn/innovation-sandbox-commons/test/mocking/mock-utils.js";
 import { ISB_ACCOUNT_TAG_SUFFIXES } from "@amzn/innovation-sandbox-commons/utils/isb-account-tags.js";
@@ -41,6 +49,7 @@ function createMockContext() {
     organizationsTaggingService: mockedOrganizationsTaggingService(),
     blueprintStore: mockedBlueprintStore(),
     blueprintDeploymentService: mockedBlueprintDeploymentService(),
+    sandboxSpacesUsageStore: mockedSandboxSpacesUsageStore(),
     logger: createMockOf(Logger),
     tracer: new Tracer(),
     globalConfig: mockGlobalConfig(),
@@ -141,10 +150,15 @@ describe("InnovationSandbox.ejectAccount()", () => {
       "Admin",
     );
 
-    expect(mockContext.leaseStore.update).toHaveBeenCalledWith(
+    expect(
+      mockContext.leaseStore.applyLifecycleTransition,
+    ).toHaveBeenCalledWith(
       expect.objectContaining({
-        ...activeLease,
-        status: "Ejected",
+        lease: activeLease,
+        transition: expect.objectContaining({
+          type: "TERMINATE",
+          expiredStatus: "Ejected",
+        }),
       }),
     );
 
@@ -180,6 +194,82 @@ describe("InnovationSandbox.ejectAccount()", () => {
       mockContext.orgsService.performAccountMoveAction.mock
         .invocationCallOrder[0]!;
     expect(untagOrder).toBeLessThan(moveOrder);
+  });
+
+  describe("terminating the account's leases", () => {
+    let mockAccount: PersistedSandboxAccount;
+
+    beforeEach(() => {
+      mockAccount = generateSchemaData(PersistedSandboxAccountSchema, {
+        status: "Active",
+      });
+      const activeLease = generateSchemaData(PersistedMonitoredLeaseSchema, {
+        awsAccountId: mockAccount.awsAccountId,
+        status: "Active",
+        userEmail: mockUser.email,
+      });
+      mockContext.sandboxAccountStore.get.mockResolvedValue({
+        result: mockAccount,
+      });
+      mockContext.leaseStore.findByStatusAndAccountID.mockResolvedValue({
+        result: [activeLease],
+        nextPageIdentifier: null,
+      } as PaginatedQueryResult<PersistedMonitoredLease>);
+    });
+
+    test.each([
+      [
+        "the lease changed",
+        new ConcurrentDataModificationException("lease changed"),
+      ],
+      ["the lease lock is held", new ResourceLockConflictError("lock held")],
+    ])(
+      "stops the ejection before any account side effect when %s",
+      async (_case, conflict) => {
+        mockContext.leaseStore.applyLifecycleTransition.mockRejectedValue(
+          conflict,
+        );
+
+        await expect(
+          InnovationSandbox.ejectAccount(
+            { sandboxAccount: mockAccount },
+            mockContext,
+          ),
+        ).rejects.toBe(conflict);
+
+        expect(
+          mockContext.organizationsTaggingService.untagAccount,
+        ).not.toHaveBeenCalled();
+        expect(
+          mockContext.orgsService.performAccountMoveAction,
+        ).not.toHaveBeenCalled();
+        expect(mockContext.idcService.revokeGroupAccess).not.toHaveBeenCalled();
+        expect(mockContext.sandboxAccountStore.delete).not.toHaveBeenCalled();
+      },
+    );
+
+    test("ejects the account anyway when a lease termination fails for another reason", async () => {
+      mockContext.leaseStore.applyLifecycleTransition.mockRejectedValue(
+        new Error("DynamoDB unavailable"),
+      );
+
+      await InnovationSandbox.ejectAccount(
+        { sandboxAccount: mockAccount },
+        mockContext,
+      );
+
+      expect(
+        mockContext.orgsService.performAccountMoveAction,
+      ).toHaveBeenCalledWith(
+        mockAccount.awsAccountId,
+        mockAccount.status,
+        "Exit",
+      );
+      expect(mockContext.idcService.revokeGroupAccess).toHaveBeenCalledTimes(2);
+      expect(mockContext.sandboxAccountStore.delete).toHaveBeenCalledWith(
+        mockAccount.awsAccountId,
+      );
+    });
   });
 
   test("untag failure does not block the ejection", async () => {

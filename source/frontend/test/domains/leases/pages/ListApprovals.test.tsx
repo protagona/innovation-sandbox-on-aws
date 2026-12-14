@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import createWrapper from "@cloudscape-design/components/test-utils/dom";
-import { screen, waitFor, within } from "@testing-library/react";
+import { KeyCode } from "@cloudscape-design/test-utils-core/utils";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { BrowserRouter } from "react-router-dom";
+import { http, HttpResponse } from "msw";
+import { BrowserRouter } from "react-router";
 import { describe, expect, test, vi } from "vitest";
 
+import { showSuccessToast } from "@amzn/innovation-sandbox-frontend/components/Toast";
 import {
   ListApprovals,
   reconcileSelectedRequests,
@@ -31,11 +34,20 @@ class ResizeObserver {
 window.ResizeObserver = ResizeObserver;
 
 const OWNER_PRINCIPAL_ID = "11111111-1111-4111-8111-111111111111";
+const OWNER_EMAIL = "owner@example.com";
 const USER_ONE_PRINCIPAL_ID = "22222222-2222-4222-8222-222222222222";
 const GROUP_PRINCIPAL_ID = "33333333-3333-4333-8333-333333333333";
 const USER_TWO_PRINCIPAL_ID = "44444444-4444-4444-8444-444444444444";
 
 // Mock the useBreadcrumb hook
+// Toasts render into a ToastContainer these tests don't mount; mock them so a
+// batch's success can be asserted directly. The review modal shows "Success"
+// only briefly before it closes, so asserting on that text races the close.
+vi.mock("@amzn/innovation-sandbox-frontend/components/Toast", () => ({
+  showErrorToast: vi.fn(),
+  showSuccessToast: vi.fn(),
+}));
+
 vi.mock("@amzn/innovation-sandbox-frontend/hooks/useBreadcrumb", () => ({
   useBreadcrumb: () => vi.fn(),
 }));
@@ -76,6 +88,88 @@ describe("ListApprovals", () => {
     });
   });
 
+  test("finds a request by its lease ID, as pasted from a details link", async () => {
+    const leaseA = withLeaseId(createPendingLease(), "lease-find-a");
+    const leaseB = withLeaseId(createPendingLease(), "lease-find-b");
+    mockLeaseApi.returns([leaseA, leaseB]);
+    server.use(mockLeaseApi.getHandler());
+    renderComponent();
+
+    await screen.findByText(leaseB.userEmail);
+    act(() => {
+      const filter = createWrapper().findPropertyFilter()!;
+      filter.setInputValue(leaseB.leaseId);
+      filter.findNativeInput().keydown(KeyCode.enter);
+    });
+
+    await waitFor(() => {
+      const rows = createWrapper().findTable()!.findRows();
+      expect(rows).toHaveLength(1);
+      expect(rows[0].getElement()).toHaveTextContent(leaseB.userEmail);
+    });
+  });
+
+  test("shows a load error with Retry instead of an empty queue when the fetch fails", async () => {
+    const { getConfig } =
+      await import("@amzn/innovation-sandbox-frontend/helpers/config");
+    let requests = 0;
+    server.use(
+      http.get(`${getConfig().ApiUrl}/leases`, () => {
+        requests += 1;
+        return HttpResponse.json(
+          { status: "error", message: "API Error" },
+          { status: 500 },
+        );
+      }),
+    );
+    const user = userEvent.setup();
+    renderComponent();
+
+    expect(
+      await screen.findByText("Failed to load approvals"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("No pending approvals")).not.toBeInTheDocument();
+
+    const requestsBeforeRetry = requests;
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(requests).toBeGreaterThan(requestsBeforeRetry));
+  });
+
+  test("names each request's checkbox by requester and lease, so one requester's leases are distinguishable", async () => {
+    const first = withLeaseId(
+      {
+        ...createPendingLease(),
+        userEmail: "same@example.com",
+        uuid: "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        originalLeaseTemplateName: "Template A",
+      },
+      "same-requester-1",
+    );
+    const second = withLeaseId(
+      {
+        ...createPendingLease(),
+        userEmail: "same@example.com",
+        uuid: "22222222-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        originalLeaseTemplateName: "Template B",
+      },
+      "same-requester-2",
+    );
+    mockLeaseApi.returns([first, second]);
+    server.use(mockLeaseApi.getHandler());
+    renderComponent();
+
+    expect(
+      await screen.findByRole("checkbox", {
+        name: "Select same@example.com, Template A (11111111)",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("checkbox", {
+        name: "Select same@example.com, Template B (22222222)",
+      }),
+    ).toBeInTheDocument();
+  });
+
   test("renders the header correctly", async () => {
     renderComponent();
     const wrapper = createWrapper();
@@ -111,7 +205,7 @@ describe("ListApprovals", () => {
     });
   });
 
-  test("displays 'No items to display' when no pending approvals", async () => {
+  test("displays 'No pending approvals' when there are none", async () => {
     mockLeaseApi.returns([]);
     server.use(mockLeaseApi.getHandler());
 
@@ -121,7 +215,7 @@ describe("ListApprovals", () => {
       const wrapper = createWrapper();
       const table = wrapper.findTable();
       expect(table?.findEmptySlot()?.getElement()).toHaveTextContent(
-        "No items to display",
+        "No pending approvals",
       );
     });
   });
@@ -245,8 +339,13 @@ describe("ListApprovals", () => {
     // desiredAssignments includes the owner as the first entry,
     // so 4 entries = owner + 3 shared principals
     const leaseWithAssignments = createPendingLease({
+      userEmail: OWNER_EMAIL,
       desiredAssignments: [
-        { principalId: OWNER_PRINCIPAL_ID, principalType: "USER" },
+        {
+          principalId: OWNER_PRINCIPAL_ID,
+          principalType: "USER",
+          email: OWNER_EMAIL,
+        },
         { principalId: USER_ONE_PRINCIPAL_ID, principalType: "USER" },
         { principalId: GROUP_PRINCIPAL_ID, principalType: "GROUP" },
         { principalId: USER_TWO_PRINCIPAL_ID, principalType: "USER" },
@@ -265,8 +364,74 @@ describe("ListApprovals", () => {
     const link = screen.getByText("3 principals").closest("a");
     expect(link).toHaveAttribute(
       "href",
-      "/approvals/test-lease-123?tab=sharing",
+      "/approvals/test-lease-123?tab=access",
     );
+  });
+
+  test("counts every legacy desired assignment when the owner is absent", async () => {
+    const leaseWithAssignments = createPendingLease({
+      userEmail: OWNER_EMAIL,
+      desiredAssignments: [
+        { principalId: USER_ONE_PRINCIPAL_ID, principalType: "USER" },
+        { principalId: GROUP_PRINCIPAL_ID, principalType: "GROUP" },
+      ],
+    });
+    mockLeaseApi.returns([leaseWithAssignments]);
+    server.use(mockLeaseApi.getHandler());
+
+    renderComponent();
+
+    await waitFor(() => {
+      expect(screen.getByText("2 principals")).toBeInTheDocument();
+    });
+  });
+
+  test("counts distinct shared principals rather than permission-set tuples", async () => {
+    const leaseWithAssignments = createPendingLease({
+      userEmail: OWNER_EMAIL,
+      desiredAssignments: [
+        {
+          principalId: OWNER_PRINCIPAL_ID,
+          principalType: "USER",
+          email: OWNER_EMAIL,
+          permissionSetArn:
+            "arn:aws:sso:::permissionSet/ssoins-1234567890abcdef/ps-0123456789abcdef",
+        },
+        {
+          principalId: OWNER_PRINCIPAL_ID,
+          principalType: "USER",
+          email: OWNER_EMAIL,
+          permissionSetArn:
+            "arn:aws:sso:::permissionSet/ssoins-1234567890abcdef/ps-1123456789abcdef",
+        },
+        {
+          principalId: USER_ONE_PRINCIPAL_ID,
+          principalType: "USER",
+          permissionSetArn:
+            "arn:aws:sso:::permissionSet/ssoins-1234567890abcdef/ps-0123456789abcdef",
+        },
+        {
+          principalId: USER_ONE_PRINCIPAL_ID,
+          principalType: "USER",
+          permissionSetArn:
+            "arn:aws:sso:::permissionSet/ssoins-1234567890abcdef/ps-1123456789abcdef",
+        },
+        {
+          principalId: USER_ONE_PRINCIPAL_ID,
+          principalType: "GROUP",
+          permissionSetArn:
+            "arn:aws:sso:::permissionSet/ssoins-1234567890abcdef/ps-0123456789abcdef",
+        },
+      ],
+    });
+    mockLeaseApi.returns([leaseWithAssignments]);
+    server.use(mockLeaseApi.getHandler());
+
+    renderComponent();
+
+    await waitFor(() => {
+      expect(screen.getByText("2 principals")).toBeInTheDocument();
+    });
   });
 
   test("displays dash when lease has no desired assignments", async () => {
@@ -294,8 +459,13 @@ describe("ListApprovals", () => {
   test("displays dash when lease has only the owner in desired assignments", async () => {
     // Only the owner entry (no additional shared principals)
     const leaseWithOwnerOnly = createPendingLease({
+      userEmail: OWNER_EMAIL,
       desiredAssignments: [
-        { principalId: OWNER_PRINCIPAL_ID, principalType: "USER" },
+        {
+          principalId: OWNER_PRINCIPAL_ID,
+          principalType: "USER",
+          email: OWNER_EMAIL,
+        },
       ],
     });
     mockLeaseApi.returns([leaseWithOwnerOnly]);
@@ -318,8 +488,13 @@ describe("ListApprovals", () => {
   test("displays singular principal text for single shared assignment", async () => {
     // Owner + 1 shared = 2 entries, displays "1 principal"
     const leaseWithOneShared = createPendingLease({
+      userEmail: OWNER_EMAIL,
       desiredAssignments: [
-        { principalId: OWNER_PRINCIPAL_ID, principalType: "USER" },
+        {
+          principalId: OWNER_PRINCIPAL_ID,
+          principalType: "USER",
+          email: OWNER_EMAIL,
+        },
         { principalId: USER_TWO_PRINCIPAL_ID, principalType: "USER" },
       ],
     });
@@ -334,17 +509,24 @@ describe("ListApprovals", () => {
   });
 
   test("successfully approves lease requests", async () => {
+    const reviews: { leaseId: string; action: unknown }[] = [];
+    vi.mocked(showSuccessToast).mockClear();
     const { http, HttpResponse } = await import("msw");
     const { getConfig } =
       await import("@amzn/innovation-sandbox-frontend/helpers/config");
 
     server.use(
-      http.post(`${getConfig().ApiUrl}/leases/:leaseId/review`, () => {
-        return HttpResponse.json({
-          status: "success",
-          data: {},
-        });
-      }),
+      http.post(
+        `${getConfig().ApiUrl}/leases/:leaseId/review`,
+        async ({ params, request }) => {
+          const { action } = (await request.json()) as { action: unknown };
+          reviews.push({ leaseId: String(params.leaseId), action });
+          return HttpResponse.json({
+            status: "success",
+            data: {},
+          });
+        },
+      ),
     );
 
     mockLeaseApi.returns([mockPendingLease]);
@@ -379,23 +561,35 @@ describe("ListApprovals", () => {
     });
     await userEvent.click(submitButton);
 
-    await waitFor(() => {
-      expect(screen.getByText("Success")).toBeInTheDocument();
-    });
+    await waitFor(() =>
+      expect(showSuccessToast).toHaveBeenCalledWith(
+        "Lease request(s) were successfully approved.",
+      ),
+    );
+    expect(reviews).toEqual([
+      { leaseId: mockPendingLease.leaseId, action: "Approve" },
+    ]);
   });
 
   test("successfully denies lease requests", async () => {
+    const reviews: { leaseId: string; action: unknown }[] = [];
+    vi.mocked(showSuccessToast).mockClear();
     const { http, HttpResponse } = await import("msw");
     const { getConfig } =
       await import("@amzn/innovation-sandbox-frontend/helpers/config");
 
     server.use(
-      http.post(`${getConfig().ApiUrl}/leases/:leaseId/review`, () => {
-        return HttpResponse.json({
-          status: "success",
-          data: {},
-        });
-      }),
+      http.post(
+        `${getConfig().ApiUrl}/leases/:leaseId/review`,
+        async ({ params, request }) => {
+          const { action } = (await request.json()) as { action: unknown };
+          reviews.push({ leaseId: String(params.leaseId), action });
+          return HttpResponse.json({
+            status: "success",
+            data: {},
+          });
+        },
+      ),
     );
 
     mockLeaseApi.returns([mockPendingLease]);
@@ -430,27 +624,39 @@ describe("ListApprovals", () => {
     });
     await userEvent.click(submitButton);
 
-    await waitFor(() => {
-      expect(screen.getByText("Success")).toBeInTheDocument();
-    });
+    await waitFor(() =>
+      expect(showSuccessToast).toHaveBeenCalledWith(
+        "Lease request(s) were successfully denied.",
+      ),
+    );
+    expect(reviews).toEqual([
+      { leaseId: mockPendingLease.leaseId, action: "Deny" },
+    ]);
   });
 
   test("treats an already-reviewed lease (benign 409) as success, not failure", async () => {
+    const reviews: { leaseId: string; action: unknown }[] = [];
+    vi.mocked(showSuccessToast).mockClear();
     const { http, HttpResponse } = await import("msw");
     const { getConfig } =
       await import("@amzn/innovation-sandbox-frontend/helpers/config");
 
     // The lease was approved in another session and is no longer pending.
     server.use(
-      http.post(`${getConfig().ApiUrl}/leases/:leaseId/review`, () => {
-        return HttpResponse.json(
-          {
-            status: "fail",
-            data: { errors: [{ message: LEASE_NOT_PENDING_REVIEW_ERROR }] },
-          },
-          { status: 409 },
-        );
-      }),
+      http.post(
+        `${getConfig().ApiUrl}/leases/:leaseId/review`,
+        async ({ params, request }) => {
+          const { action } = (await request.json()) as { action: unknown };
+          reviews.push({ leaseId: String(params.leaseId), action });
+          return HttpResponse.json(
+            {
+              status: "fail",
+              data: { errors: [{ message: LEASE_NOT_PENDING_REVIEW_ERROR }] },
+            },
+            { status: 409 },
+          );
+        },
+      ),
     );
 
     mockLeaseApi.returns([mockPendingLease]);
@@ -485,9 +691,14 @@ describe("ListApprovals", () => {
     });
     await userEvent.click(submitButton);
 
-    await waitFor(() => {
-      expect(screen.getByText("Success")).toBeInTheDocument();
-    });
+    await waitFor(() =>
+      expect(showSuccessToast).toHaveBeenCalledWith(
+        "Lease request(s) were successfully approved.",
+      ),
+    );
+    expect(reviews).toEqual([
+      { leaseId: mockPendingLease.leaseId, action: "Approve" },
+    ]);
     expect(screen.queryByText("Failed")).not.toBeInTheDocument();
   });
 

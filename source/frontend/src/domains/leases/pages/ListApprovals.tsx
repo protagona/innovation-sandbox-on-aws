@@ -1,12 +1,12 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { Table } from "@aws-northstar/ui";
 import {
+  Alert,
+  Box,
   Button,
   ButtonDropdown,
   Header,
-  SpaceBetween,
 } from "@cloudscape-design/components";
 import { useQueryClient } from "@tanstack/react-query";
 import { DateTime } from "luxon";
@@ -14,6 +14,11 @@ import { useEffect, useState } from "react";
 
 import { useAppLayoutContext } from "@amzn/innovation-sandbox-frontend/components/AppLayout/AppLayoutContext";
 import { ContentLayout } from "@amzn/innovation-sandbox-frontend/components/ContentLayout";
+import {
+  FilterableColumnDefinition,
+  FilterableTable,
+  withFilteringDefaults,
+} from "@amzn/innovation-sandbox-frontend/components/FilterableTable";
 import { InfoLink } from "@amzn/innovation-sandbox-frontend/components/InfoLink";
 import { Markdown } from "@amzn/innovation-sandbox-frontend/components/Markdown";
 import { BatchActionReview } from "@amzn/innovation-sandbox-frontend/components/MultiSelectTableActionReview";
@@ -22,6 +27,8 @@ import {
   showErrorToast,
   showSuccessToast,
 } from "@amzn/innovation-sandbox-frontend/components/Toast";
+import { assignmentPrincipalKey } from "@amzn/innovation-sandbox-frontend/domains/leases/assignments/assignmentPermissionSets";
+import { getLeaseDisplayName } from "@amzn/innovation-sandbox-frontend/domains/leases/helpers";
 import {
   useGetPendingApprovals,
   useReviewLease,
@@ -54,6 +61,21 @@ const DateRequestedCell = ({ lease }: { lease: LeaseView }) =>
 
 const CommentsCell = ({ lease }: { lease: LeaseView }) => <>{lease.comments}</>;
 
+export const getSharedPrincipalCount = (lease: LeaseView): number => {
+  const assignments = lease.desiredAssignments ?? [];
+  const owner = assignments.find(
+    ({ email, principalType }) =>
+      principalType === "USER" &&
+      email?.toLowerCase() === lease.userEmail.toLowerCase(),
+  );
+  const ownerKey = owner ? assignmentPrincipalKey(owner) : undefined;
+  return new Set(
+    assignments
+      .map(assignmentPrincipalKey)
+      .filter((principalKey) => principalKey !== ownerKey),
+  ).size;
+};
+
 const SharedPrincipalsCell = ({
   lease,
   includeLinks,
@@ -61,16 +83,13 @@ const SharedPrincipalsCell = ({
   lease: LeaseView;
   includeLinks: boolean;
 }) => {
-  // desiredAssignments always includes the owner as the first entry,
-  // so subtract 1 to show only additional shared principals.
-  const totalCount = lease.desiredAssignments?.length ?? 0;
-  const sharedCount = Math.max(0, totalCount - 1);
+  const sharedCount = getSharedPrincipalCount(lease);
   if (sharedCount === 0) {
     return "-";
   }
   const label = `${sharedCount} ${sharedCount === 1 ? "principal" : "principals"}`;
   return includeLinks ? (
-    <TextLink to={`/approvals/${lease.leaseId}?tab=sharing`}>{label}</TextLink>
+    <TextLink to={`/approvals/${lease.leaseId}?tab=access`}>{label}</TextLink>
   ) : (
     label
   );
@@ -98,7 +117,16 @@ type ReviewModalContentProps = {
   setSelectedRequests: React.Dispatch<React.SetStateAction<LeaseView[]>>;
 };
 
-const createColumnDefinitions = (includeLinks: boolean) => [
+const FILTERING_PROPERTIES = withFilteringDefaults([
+  { key: "userEmail", propertyLabel: "Requested by" },
+  { key: "leaseId", propertyLabel: "Lease ID" },
+  { key: "originalLeaseTemplateName", propertyLabel: "Lease Template" },
+  { key: "comments", propertyLabel: "Comments", operators: [":", "!:"] },
+]);
+
+const createColumnDefinitions = (
+  includeLinks: boolean,
+): FilterableColumnDefinition<LeaseView>[] => [
   {
     id: "requestor",
     header: "Requested by",
@@ -131,8 +159,7 @@ const createColumnDefinitions = (includeLinks: boolean) => [
     id: "sharedPrincipals",
     header: "Shared with",
     sortingComparator: (a: LeaseView, b: LeaseView) =>
-      Math.max(0, (a.desiredAssignments?.length ?? 0) - 1) -
-      Math.max(0, (b.desiredAssignments?.length ?? 0) - 1),
+      getSharedPrincipalCount(a) - getSharedPrincipalCount(b),
     cell: (lease: LeaseView) => (
       <SharedPrincipalsCell lease={lease} includeLinks={includeLinks} />
     ), // NOSONAR typescript:S6478 - the way the table component works requires defining component during render
@@ -210,7 +237,12 @@ export const ListApprovals = () => {
   const [selectedRequests, setSelectedRequests] = useState<LeaseView[]>([]);
 
   // api hooks
-  const { data: requests, isFetching, refetch } = useGetPendingApprovals();
+  const {
+    data: requests,
+    isFetching,
+    isError,
+    refetch,
+  } = useGetPendingApprovals();
   const { mutateAsync: reviewLease } = useReviewLease({
     skipInvalidation: true,
   });
@@ -244,11 +276,6 @@ export const ListApprovals = () => {
     });
   };
 
-  const handleSelectionChange = ({ detail }: { detail: any }) => {
-    const approvals = detail.selectedItems as LeaseView[];
-    setSelectedRequests(approvals);
-  };
-
   return (
     <ContentLayout
       disablePadding
@@ -262,36 +289,54 @@ export const ListApprovals = () => {
         </Header>
       }
     >
-      <Table
-        stripedRows
+      <FilterableTable<LeaseView>
+        title="Approvals"
         trackBy="leaseId"
         columnDefinitions={createColumnDefinitions(true)}
-        header="Approvals"
-        totalItemsCount={(requests || []).length}
-        items={requests || []}
-        selectedItems={selectedRequests}
-        onSelectionChange={handleSelectionChange}
+        initialSortingColumn={{ sortingField: "userEmail" }}
+        getItemLabel={(lease) =>
+          `${lease.userEmail}, ${getLeaseDisplayName(lease)}`
+        }
+        filteringProperties={FILTERING_PROPERTIES}
+        items={requests ?? []}
         loading={isFetching}
-        actions={
-          <SpaceBetween direction="horizontal" size="s">
-            <Button
-              iconName="refresh"
-              onClick={() => refetch()}
-              disabled={isFetching}
-            />
-            <ButtonDropdown
-              disabled={selectedRequests.length === 0}
-              items={[
-                { text: "Approve request(s)", id: "approve" },
-                { text: "Deny request(s)", id: "deny" },
-              ]}
-              onItemClick={({ detail }) => {
-                showReviewModal(detail.id === "approve" ? "approve" : "deny");
-              }}
+        loadingText="Loading approvals..."
+        selectionType="multi"
+        pageScopedSelection
+        selectedItems={selectedRequests}
+        onSelectionChange={setSelectedRequests}
+        onRefresh={() => refetch()}
+        refreshAriaLabel="Refresh approvals"
+        emptyContent={
+          <Box textAlign="center" color="inherit" variant="p">
+            No pending approvals
+          </Box>
+        }
+        isError={isError}
+        errorContent={
+          <Box textAlign="center" color="inherit" padding="l">
+            <Alert
+              type="error"
+              header="Failed to load approvals"
+              action={<Button onClick={() => refetch()}>Retry</Button>}
             >
-              Actions
-            </ButtonDropdown>
-          </SpaceBetween>
+              An error occurred while fetching lease requests.
+            </Alert>
+          </Box>
+        }
+        headerActions={
+          <ButtonDropdown
+            disabled={selectedRequests.length === 0}
+            items={[
+              { text: "Approve request(s)", id: "approve" },
+              { text: "Deny request(s)", id: "deny" },
+            ]}
+            onItemClick={({ detail }) => {
+              showReviewModal(detail.id === "approve" ? "approve" : "deny");
+            }}
+          >
+            Actions
+          </ButtonDropdown>
         }
       />
     </ContentLayout>

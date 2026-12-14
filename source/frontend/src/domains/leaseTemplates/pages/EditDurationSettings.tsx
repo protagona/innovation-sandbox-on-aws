@@ -11,7 +11,7 @@ import {
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useEffect, useMemo } from "react";
 import { FormProvider, useForm } from "react-hook-form";
-import { useNavigate, useParams } from "react-router-dom";
+import { useNavigate, useParams } from "react-router";
 
 import { useAppLayoutContext } from "@amzn/innovation-sandbox-frontend/components/AppLayout/AppLayoutContext";
 import { ContentLayout } from "@amzn/innovation-sandbox-frontend/components/ContentLayout";
@@ -91,7 +91,7 @@ export const EditDurationSettings = () => {
       reset({
         maxDurationEnabled: !!leaseTemplate.leaseDurationInHours,
         leaseDurationInHours: leaseTemplate.leaseDurationInHours,
-        durationThresholds: leaseTemplate.durationThresholds,
+        durationThresholds: leaseTemplate.durationThresholds ?? [],
       });
     }
   }, [leaseTemplate, reset]);
@@ -179,6 +179,7 @@ export const EditDurationSettings = () => {
               <DurationSettingsForm
                 requireMaxDuration={requireMaxDuration}
                 globalMaxDurationHours={globalMaxDurationHours}
+                predictiveBudgetEnabled={leaseTemplate.predictiveBudgetEnabled}
               />
             </Container>
 

@@ -4,7 +4,7 @@
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { BrowserRouter as Router } from "react-router-dom";
+import { BrowserRouter as Router } from "react-router";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import {
@@ -20,8 +20,8 @@ import { renderWithQueryClient } from "@amzn/innovation-sandbox-frontend/setupTe
 const mockNavigate = vi.fn();
 const mockUuid = mockBasicLeaseTemplate.uuid;
 
-vi.mock("react-router-dom", async () => {
-  const actual = await vi.importActual("react-router-dom");
+vi.mock("react-router", async () => {
+  const actual = await vi.importActual("react-router");
   return {
     ...actual,
     useNavigate: () => mockNavigate,
@@ -112,6 +112,47 @@ describe("EditBasicDetails", () => {
         "Basic details updated successfully.",
       );
       expect(mockNavigate).toHaveBeenCalledWith(`/lease_templates/${mockUuid}`);
+    });
+  });
+
+  test("submits private visibility after disabling requests on a public template", async () => {
+    const submitSpy = vi.fn();
+    server.use(
+      http.get(`${getConfig().ApiUrl}/leaseTemplates/${mockUuid}`, () =>
+        HttpResponse.json({
+          status: "success",
+          data: { ...mockBasicLeaseTemplate, visibility: "PUBLIC" },
+        }),
+      ),
+      http.put(
+        `${getConfig().ApiUrl}/leaseTemplates/${mockUuid}`,
+        async ({ request }) => {
+          const data = await request.json();
+          submitSpy(data);
+          return HttpResponse.json({ status: "success", data });
+        },
+      ),
+    );
+
+    renderComponent();
+    const user = userEvent.setup();
+
+    const requestToggle = await screen.findByRole("checkbox", {
+      name: /requests allowed/i,
+    });
+    expect(requestToggle).toBeChecked();
+
+    await user.click(requestToggle);
+    expect(
+      screen.getByRole("checkbox", { name: /assignment only/i }),
+    ).not.toBeChecked();
+
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await waitFor(() => {
+      expect(submitSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ visibility: "PRIVATE" }),
+      );
     });
   });
 

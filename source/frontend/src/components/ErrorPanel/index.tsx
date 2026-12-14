@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { Alert, Box, Button } from "@cloudscape-design/components";
-import { useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router";
 
 interface ErrorPanelProps {
   header?: string;
@@ -43,7 +43,7 @@ export const ErrorPanel = ({
       )}
     </Alert>
   );
-  if (error && error.toString().includes("403")) {
+  if (error?.toString().includes("403")) {
     return sessionExpiredAlert;
   } else {
     return errorAlert;

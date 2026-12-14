@@ -4,7 +4,7 @@
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { describe, expect, test, vi } from "vitest";
 
 import { SandboxAccountView } from "@amzn/innovation-sandbox-frontend/domains/accounts/model";
@@ -27,8 +27,8 @@ window.ResizeObserver = ResizeObserver;
 const mockNavigate = vi.fn();
 const mockSetBreadcrumb = vi.fn();
 
-vi.mock("react-router-dom", async () => {
-  const actual = await vi.importActual("react-router-dom");
+vi.mock("react-router", async () => {
+  const actual = await vi.importActual("react-router");
   return {
     ...actual,
     useNavigate: () => mockNavigate,
@@ -169,7 +169,7 @@ describe("AccountDetails", () => {
     expect(ejectButton).not.toBeDisabled();
   });
 
-  test("eject modal requires typing 'eject' to enable submit", async () => {
+  test("eject modal warns about cleanup and requires typing 'eject' to enable submit", async () => {
     const user = userEvent.setup();
     const account = createSandboxAccount({ status: "Available" });
     setupAccountApi(account);
@@ -185,6 +185,10 @@ describe("AccountDetails", () => {
     await waitFor(() => {
       expect(screen.getByPlaceholderText("eject")).toBeInTheDocument();
     });
+
+    const modal = screen.getByRole("dialog");
+    expect(modal).toHaveTextContent(/does not run account cleanup/i);
+    expect(modal).toHaveTextContent(/continue to incur charges/i);
 
     // Submit button should be disabled initially
     const submitButton = screen.getByRole("button", { name: "Eject" });

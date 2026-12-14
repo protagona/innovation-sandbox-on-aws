@@ -53,6 +53,12 @@ phases:
         echo "IDC_ACCOUNT_PROFILE=isb-identity-center" >> .env
         echo "HUB_ACCOUNT_PROFILE=isb-hub" >> .env
 
+        # v1.4.0 deploys with --previous-parameters=false, so an omitted value resets to the
+        # template default, which for this one allows every Bedrock inference profile. Always
+        # write the value, empty included, and refuse to build if the line is missing.
+        echo "BEDROCK_INFERENCE_PROFILE_PATTERNS=\"${BEDROCK_INFERENCE_PROFILE_PATTERNS-}\"" >> .env
+        grep -q '^BEDROCK_INFERENCE_PROFILE_PATTERNS=' .env || { echo "BEDROCK_INFERENCE_PROFILE_PATTERNS missing from .env"; exit 1; }
+
         echo "Generated .env file contents:"
         cat .env
         echo "Testing .env file..."

@@ -3,14 +3,21 @@
 
 import { ConstraintViolationException } from "@aws-sdk/client-organizations";
 
-import { ResourceLockConflictError } from "@amzn/innovation-sandbox-commons/data/errors.js";
-import { PersistedMonitoredLeaseSchema } from "@amzn/innovation-sandbox-commons/data/lease/lease.js";
+import {
+  ConcurrentDataModificationException,
+  ResourceLockConflictError,
+} from "@amzn/innovation-sandbox-commons/data/errors.js";
+import {
+  PersistedMonitoredLease,
+  PersistedMonitoredLeaseSchema,
+} from "@amzn/innovation-sandbox-commons/data/lease/lease.js";
 import { PrincipalStore } from "@amzn/innovation-sandbox-commons/data/principal/principal-store.js";
 import { PersistedPrincipalCacheItemSchema } from "@amzn/innovation-sandbox-commons/data/principal/principal.js";
 import {
   InnovationSandbox,
   M2mAssigneeNotAllowedError,
 } from "@amzn/innovation-sandbox-commons/innovation-sandbox.js";
+import { IneligibleLeaseOwnerError } from "@amzn/innovation-sandbox-commons/isb-services/lease-assignment/index.js";
 import { searchableLeaseProperties } from "@amzn/innovation-sandbox-commons/observability/logging.js";
 import { generateSchemaData } from "@amzn/innovation-sandbox-commons/test/generate-schema-data.js";
 import {
@@ -28,6 +35,7 @@ import {
 import { Logger } from "@aws-lambda-powertools/logger";
 import { Tracer } from "@aws-lambda-powertools/tracer";
 import { randomUUID } from "crypto";
+import { DateTime, Settings } from "luxon";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 function createMockContext() {
@@ -42,6 +50,18 @@ function createMockContext() {
   };
 }
 
+const builtInUserPermissionSetArn =
+  "arn:aws:sso:::permissionSet/ssoins-1234567890abcdef/ps-builtIn123456789";
+
+function generatePublishableLease(
+  overrides: Partial<PersistedMonitoredLease>,
+): PersistedMonitoredLease {
+  return generateSchemaData(PersistedMonitoredLeaseSchema, {
+    leaseDurationInHours: 24,
+    ...overrides,
+  });
+}
+
 describe("InnovationSandbox.publishLease()", () => {
   let mockContext: ReturnType<typeof createMockContext>;
   let mockUser: IdcIdentity;
@@ -50,9 +70,13 @@ describe("InnovationSandbox.publishLease()", () => {
     mockContext = createMockContext();
     mockUser = generateSchemaData(IdcIdentitySchema, {
       displayName: "Test Owner",
+      roles: ["User"],
     });
+    mockContext.idcService.getBuiltInUserPermissionSetArn.mockResolvedValue(
+      builtInUserPermissionSetArn,
+    );
 
-    mockContext.idcService.getUserFromEmail.mockImplementation(
+    mockContext.idcService.getIsbMemberFromEmail.mockImplementation(
       async (email) => {
         if (email === mockUser.email) {
           return mockUser;
@@ -108,8 +132,18 @@ describe("InnovationSandbox.publishLease()", () => {
     vi.resetAllMocks();
   });
 
+  /** The single PUBLISH transition write, with its lock owner. */
+  function publishWrite() {
+    const call =
+      mockContext.leaseStore.applyLifecycleTransition.mock.calls[0]![0];
+    if (call.transition.type !== "PUBLISH") {
+      throw new Error(`Unexpected ${call.transition.type} transition`);
+    }
+    return { ...call.transition, ownerId: call.lockOwnerId, lease: call.lease };
+  }
+
   test("Rejects an M2M-assignee lease with a logged error (defense-in-depth)", async () => {
-    const lease = generateSchemaData(PersistedMonitoredLeaseSchema, {
+    const lease = generatePublishableLease({
       status: "Active",
       userEmail: buildM2mSyntheticEmail("some-client", "Admin"),
       desiredAssignments: undefined,
@@ -119,10 +153,10 @@ describe("InnovationSandbox.publishLease()", () => {
       InnovationSandbox.publishLease({ lease }, mockContext),
     ).rejects.toThrow(M2mAssigneeNotAllowedError);
 
-    expect(mockContext.idcService.getUserFromEmail).not.toHaveBeenCalled();
+    expect(mockContext.idcService.getIsbMemberFromEmail).not.toHaveBeenCalled();
     expect(mockContext.leaseStore.update).not.toHaveBeenCalled();
     expect(
-      mockContext.leaseStore.acquireLockWithDesiredAssignments,
+      mockContext.leaseStore.applyLifecycleTransition,
     ).not.toHaveBeenCalled();
     expect(mockContext.logger.error).toHaveBeenCalledWith(
       expect.stringContaining("IDC-grant code path"),
@@ -131,7 +165,7 @@ describe("InnovationSandbox.publishLease()", () => {
   });
 
   test("should request async assignment processing and send LeaseApprovedEvent for Active lease", async () => {
-    const lease = generateSchemaData(PersistedMonitoredLeaseSchema, {
+    const lease = generatePublishableLease({
       status: "Active",
       userEmail: mockUser.email,
       approvedBy: "manager@example.com",
@@ -151,25 +185,24 @@ describe("InnovationSandbox.publishLease()", () => {
       mockContext.idcService.transactionalRevokeGroupAccess,
     ).not.toHaveBeenCalled();
 
-    // Optimistic concurrency: update is called with `expected = lease` so a
-    // concurrent state-modifying write between read and put fails the condition.
-    expect(mockContext.leaseStore.update).toHaveBeenCalledWith(
-      expect.objectContaining({ status: "Active", uuid: lease.uuid }),
-      lease,
-    );
-
-    // Owner added to desiredAssignments + lock acquired with intent PUBLISH.
+    // One guarded transition write, decided against `lease`, takes the
+    // PUBLISH lock and writes Active, the dates and the owner-enriched set.
+    expect(mockContext.leaseStore.update).not.toHaveBeenCalled();
     expect(
       mockContext.leaseStore.acquireLockWithDesiredAssignments,
-    ).toHaveBeenCalledWith(
+    ).not.toHaveBeenCalled();
+    expect(
+      mockContext.leaseStore.applyLifecycleTransition,
+    ).toHaveBeenCalledOnce();
+    expect(publishWrite()).toEqual(
       expect.objectContaining({
-        leaseId: lease.uuid,
-        userEmail: lease.userEmail,
-        meta: { intent: "PUBLISH" },
+        lease,
+        type: "PUBLISH",
         desiredAssignments: [
           {
             principalId: mockUser.userId,
             principalType: "USER",
+            permissionSetArn: builtInUserPermissionSetArn,
             email: lease.userEmail,
             displayName: mockUser.displayName,
           },
@@ -177,10 +210,16 @@ describe("InnovationSandbox.publishLease()", () => {
       }),
     );
 
-    // The same lockOwnerId flows through acquireLock and the AssignmentRequested event.
-    const acquireCall =
-      mockContext.leaseStore.acquireLockWithDesiredAssignments.mock
-        .calls[0]![0];
+    // The same lockOwnerId flows through the transition and the AssignmentRequested event.
+    const acquireCall = publishWrite();
+    // AssignmentRequested is published only after the transition commits.
+    expect(
+      mockContext.leaseStore.applyLifecycleTransition.mock
+        .invocationCallOrder[0],
+    ).toBeLessThan(
+      mockContext.isbEventBridgeClient.sendIsbEvent.mock
+        .invocationCallOrder[0]!,
+    );
     expect(acquireCall.ownerId).toMatch(
       /^publish-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
     );
@@ -220,7 +259,7 @@ describe("InnovationSandbox.publishLease()", () => {
       { principalId: groupPrincipalId, principalType: "GROUP" as const },
       { principalId: userPrincipalId, principalType: "USER" as const },
     ];
-    const lease = generateSchemaData(PersistedMonitoredLeaseSchema, {
+    const lease = generatePublishableLease({
       status: "Active",
       userEmail: mockUser.email,
       desiredAssignments: preApproval,
@@ -252,11 +291,8 @@ describe("InnovationSandbox.publishLease()", () => {
 
     await InnovationSandbox.publishLease({ lease }, mockContext);
 
-    expect(
-      mockContext.leaseStore.acquireLockWithDesiredAssignments,
-    ).toHaveBeenCalledWith(
+    expect(publishWrite()).toEqual(
       expect.objectContaining({
-        meta: { intent: "PUBLISH" },
         desiredAssignments: expect.arrayContaining([
           expect.objectContaining({
             principalId: groupPrincipalId,
@@ -272,6 +308,7 @@ describe("InnovationSandbox.publishLease()", () => {
           expect.objectContaining({
             principalId: mockUser.userId,
             principalType: "USER",
+            permissionSetArn: builtInUserPermissionSetArn,
             email: lease.userEmail,
             ...(mockUser.displayName
               ? { displayName: mockUser.displayName }
@@ -280,9 +317,7 @@ describe("InnovationSandbox.publishLease()", () => {
         ]),
       }),
     );
-    const call =
-      mockContext.leaseStore.acquireLockWithDesiredAssignments.mock
-        .calls[0]![0];
+    const call = publishWrite();
     expect(call.desiredAssignments).toHaveLength(preApproval.length + 1);
   });
 
@@ -295,7 +330,7 @@ describe("InnovationSandbox.publishLease()", () => {
       },
       { principalId: otherUserId, principalType: "USER" as const },
     ];
-    const lease = generateSchemaData(PersistedMonitoredLeaseSchema, {
+    const lease = generatePublishableLease({
       status: "Active",
       userEmail: mockUser.email,
       desiredAssignments: preApproval,
@@ -320,9 +355,7 @@ describe("InnovationSandbox.publishLease()", () => {
 
     await InnovationSandbox.publishLease({ lease }, mockContext);
 
-    const call =
-      mockContext.leaseStore.acquireLockWithDesiredAssignments.mock
-        .calls[0]![0];
+    const call = publishWrite();
     const ownerOccurrences = call.desiredAssignments.filter(
       (a) => a.principalId === mockUser.userId,
     );
@@ -331,7 +364,7 @@ describe("InnovationSandbox.publishLease()", () => {
   });
 
   test("treats an empty desiredAssignments array the same as undefined (owner-only)", async () => {
-    const lease = generateSchemaData(PersistedMonitoredLeaseSchema, {
+    const lease = generatePublishableLease({
       status: "Active",
       userEmail: mockUser.email,
       desiredAssignments: [],
@@ -339,18 +372,19 @@ describe("InnovationSandbox.publishLease()", () => {
 
     await InnovationSandbox.publishLease({ lease }, mockContext);
 
-    // triggerAssignmentProcessing enriches the owner-only assignment internally
-    expect(mockContext.principalStore.batchGetCacheItems).toHaveBeenCalledWith([
-      { principalId: mockUser.userId, principalType: "USER" },
-    ]);
     expect(
-      mockContext.leaseStore.acquireLockWithDesiredAssignments,
-    ).toHaveBeenCalledWith(
+      mockContext.principalStore.batchGetCacheItems,
+    ).not.toHaveBeenCalled();
+    expect(
+      mockContext.idcService.getCachedPrincipalById,
+    ).not.toHaveBeenCalled();
+    expect(publishWrite()).toEqual(
       expect.objectContaining({
         desiredAssignments: [
           {
             principalId: mockUser.userId,
             principalType: "USER",
+            permissionSetArn: builtInUserPermissionSetArn,
             email: lease.userEmail,
             displayName: mockUser.displayName,
           },
@@ -359,10 +393,14 @@ describe("InnovationSandbox.publishLease()", () => {
     );
   });
 
-  test("propagates an undefined IDC displayName onto the owner assignment", async () => {
-    mockUser = { ...mockUser, displayName: undefined };
-    mockContext.idcService.getUserFromEmail.mockResolvedValue(mockUser);
-    const lease = generateSchemaData(PersistedMonitoredLeaseSchema, {
+  test("falls back to the IDC user name when the display name is missing", async () => {
+    mockUser = {
+      ...mockUser,
+      displayName: undefined,
+      userName: "test-owner",
+    };
+    mockContext.idcService.getIsbMemberFromEmail.mockResolvedValue(mockUser);
+    const lease = generatePublishableLease({
       status: "Active",
       userEmail: mockUser.email,
       desiredAssignments: undefined,
@@ -370,27 +408,26 @@ describe("InnovationSandbox.publishLease()", () => {
 
     await InnovationSandbox.publishLease({ lease }, mockContext);
 
-    const call =
-      mockContext.leaseStore.acquireLockWithDesiredAssignments.mock
-        .calls[0]![0];
+    const call = publishWrite();
     expect(call.desiredAssignments).toEqual([
       {
         principalId: mockUser.userId,
         principalType: "USER",
+        permissionSetArn: builtInUserPermissionSetArn,
         email: lease.userEmail,
-        displayName: undefined,
+        displayName: "test-owner",
       },
     ]);
   });
 
   test("propagates ResourceLockConflictError without releasing the lock or emitting events", async () => {
-    const lease = generateSchemaData(PersistedMonitoredLeaseSchema, {
+    const lease = generatePublishableLease({
       status: "Active",
       userEmail: mockUser.email,
       desiredAssignments: undefined,
     });
     const conflict = new ResourceLockConflictError("locked");
-    mockContext.leaseStore.acquireLockWithDesiredAssignments.mockRejectedValueOnce(
+    mockContext.leaseStore.applyLifecycleTransition.mockRejectedValueOnce(
       conflict,
     );
 
@@ -407,8 +444,31 @@ describe("InnovationSandbox.publishLease()", () => {
     ).not.toHaveBeenCalled();
   });
 
+  test("has no event or tagging side effect when the assignments changed before the write", async () => {
+    const lease = generatePublishableLease({
+      status: "Provisioning",
+      userEmail: mockUser.email,
+      desiredAssignments: undefined,
+    });
+    mockContext.leaseStore.applyLifecycleTransition.mockRejectedValueOnce(
+      new ConcurrentDataModificationException("desiredAssignments changed"),
+    );
+
+    await expect(
+      InnovationSandbox.publishLease({ lease }, mockContext),
+    ).rejects.toThrow(ConcurrentDataModificationException);
+
+    expect(mockContext.leaseStore.update).not.toHaveBeenCalled();
+    expect(
+      mockContext.isbEventBridgeClient.sendIsbEvent,
+    ).not.toHaveBeenCalled();
+    expect(
+      mockContext.organizationsTaggingService.applyLeaseTags,
+    ).not.toHaveBeenCalled();
+  });
+
   test("releases the lock with the same ownerId if publishing the AssignmentRequested event fails", async () => {
-    const lease = generateSchemaData(PersistedMonitoredLeaseSchema, {
+    const lease = generatePublishableLease({
       status: "Active",
       userEmail: mockUser.email,
       desiredAssignments: undefined,
@@ -424,9 +484,7 @@ describe("InnovationSandbox.publishLease()", () => {
       InnovationSandbox.publishLease({ lease }, mockContext),
     ).rejects.toBe(eventError);
 
-    const acquireCall =
-      mockContext.leaseStore.acquireLockWithDesiredAssignments.mock
-        .calls[0]![0];
+    const acquireCall = publishWrite();
     const releaseCall = mockContext.leaseStore.releaseLock.mock.calls[0]![0];
     expect(releaseCall.ownerId).toBe(acquireCall.ownerId);
     expect(releaseCall).toEqual(
@@ -449,7 +507,7 @@ describe("InnovationSandbox.publishLease()", () => {
   });
 
   test("still propagates the original publish error when releaseLock cleanup also fails", async () => {
-    const lease = generateSchemaData(PersistedMonitoredLeaseSchema, {
+    const lease = generatePublishableLease({
       status: "Active",
       userEmail: mockUser.email,
       desiredAssignments: undefined,
@@ -473,7 +531,7 @@ describe("InnovationSandbox.publishLease()", () => {
   });
 
   test("should update lease status from Provisioning to Active and set startDate/expirationDate", async () => {
-    const lease = generateSchemaData(PersistedMonitoredLeaseSchema, {
+    const lease = generatePublishableLease({
       status: "Provisioning",
       userEmail: mockUser.email,
       leaseDurationInHours: 24,
@@ -481,20 +539,42 @@ describe("InnovationSandbox.publishLease()", () => {
 
     await InnovationSandbox.publishLease({ lease }, mockContext);
 
-    expect(mockContext.leaseStore.update).toHaveBeenCalledWith(
+    expect(publishWrite()).toEqual(
       expect.objectContaining({
-        status: "Active",
+        lease,
         startDate: expect.any(String),
         expirationDate: expect.any(String),
-        userEmail: lease.userEmail,
-        uuid: lease.uuid,
       }),
-      lease,
     );
   });
 
+  test("should set expirationDate exactly leaseDurationInHours after startDate", async () => {
+    // Every clock read advances 1 ms, so two separate reads would store a
+    // duration 1 ms longer than the lease's.
+    let clockMillis = DateTime.fromISO("2024-12-20T08:45:00.000Z").toMillis();
+    Settings.now = () => clockMillis++;
+    try {
+      const lease = generateSchemaData(PersistedMonitoredLeaseSchema, {
+        status: "Provisioning",
+        userEmail: mockUser.email,
+        leaseDurationInHours: 168,
+      });
+
+      await InnovationSandbox.publishLease({ lease }, mockContext);
+
+      const { startDate, expirationDate } = publishWrite();
+      expect(
+        DateTime.fromISO(expirationDate!)
+          .diff(DateTime.fromISO(startDate), "hours")
+          .as("hours"),
+      ).toBe(168);
+    } finally {
+      Settings.now = () => Date.now();
+    }
+  });
+
   test("should update lease to set startDate and expirationDate even if already Active", async () => {
-    const lease = generateSchemaData(PersistedMonitoredLeaseSchema, {
+    const lease = generatePublishableLease({
       status: "Active",
       userEmail: mockUser.email,
       leaseDurationInHours: 24,
@@ -502,17 +582,13 @@ describe("InnovationSandbox.publishLease()", () => {
 
     await InnovationSandbox.publishLease({ lease }, mockContext);
 
-    expect(mockContext.leaseStore.update).toHaveBeenCalledWith(
+    expect(publishWrite()).toEqual(
       expect.objectContaining({
-        status: "Active",
+        lease,
         startDate: expect.any(String),
         expirationDate: expect.any(String),
       }),
-      lease,
     );
-    expect(
-      mockContext.leaseStore.acquireLockWithDesiredAssignments,
-    ).toHaveBeenCalled();
     expect(mockContext.isbEventBridgeClient.sendIsbEvent).toHaveBeenCalledWith(
       mockContext.tracer,
       expect.objectContaining({ DetailType: "AssignmentRequested" }),
@@ -520,7 +596,7 @@ describe("InnovationSandbox.publishLease()", () => {
   });
 
   test("should log lease publication with searchable properties", async () => {
-    const lease = generateSchemaData(PersistedMonitoredLeaseSchema, {
+    const lease = generatePublishableLease({
       status: "Active",
       userEmail: mockUser.email,
       approvedBy: "AUTO_APPROVED",
@@ -538,24 +614,25 @@ describe("InnovationSandbox.publishLease()", () => {
     );
   });
 
-  test("should throw error if user not found", async () => {
-    const lease = generateSchemaData(PersistedMonitoredLeaseSchema, {
+  test("rejects when the lease owner is not an ISB member", async () => {
+    const lease = generatePublishableLease({
       userEmail: "nonexistent@example.com",
     });
 
-    mockContext.idcService.getUserFromEmail.mockResolvedValue(undefined);
+    mockContext.idcService.getIsbMemberFromEmail.mockResolvedValue(undefined);
 
     await expect(
       InnovationSandbox.publishLease({ lease }, mockContext),
-    ).rejects.toThrow("Unable to retrieve user information");
+    ).rejects.toThrow(new IneligibleLeaseOwnerError(lease.userEmail));
   });
 
   test("calls applyLeaseTags with the published lease and the IDC userId", async () => {
-    const lease = generateSchemaData(PersistedMonitoredLeaseSchema, {
+    const templateUuid = randomUUID();
+    const lease = generatePublishableLease({
       status: "Active",
       userEmail: mockUser.email,
       costReportGroup: "team-alpha",
-      originalLeaseTemplateUuid: "template-uuid-xyz",
+      originalLeaseTemplateUuid: templateUuid,
     });
 
     await InnovationSandbox.publishLease({ lease }, mockContext);
@@ -567,15 +644,58 @@ describe("InnovationSandbox.publishLease()", () => {
         uuid: lease.uuid,
         awsAccountId: lease.awsAccountId,
         costReportGroup: "team-alpha",
-        originalLeaseTemplateUuid: "template-uuid-xyz",
+        originalLeaseTemplateUuid: templateUuid,
         status: "Active",
       }),
       mockUser.userId,
     );
   });
 
+  test("uses the committed transition image (metadata and monitoring) as the published lease", async () => {
+    const lease = generatePublishableLease({
+      status: "Provisioning",
+      userEmail: mockUser.email,
+      totalCostAccrued: 0,
+      meta: { lastEditTime: "2024-01-01T00:00:00.000Z", schemaVersion: 5 },
+    });
+    const committedMeta = {
+      lastEditTime: "2024-06-01T12:00:00.000Z",
+      schemaVersion: 5,
+    };
+    const defaultImpl =
+      mockContext.leaseStore.applyLifecycleTransition.getMockImplementation()!;
+    mockContext.leaseStore.applyLifecycleTransition.mockImplementationOnce(
+      async (props) => {
+        const result = await defaultImpl(props);
+        return {
+          ...result,
+          lease: { ...result.lease, meta: committedMeta, totalCostAccrued: 42 },
+        };
+      },
+    );
+
+    await InnovationSandbox.publishLease({ lease }, mockContext);
+
+    expect(
+      mockContext.leaseStore.applyLifecycleTransition,
+    ).toHaveBeenCalledOnce();
+    expect(
+      mockContext.organizationsTaggingService.applyLeaseTags,
+    ).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: "Active",
+        meta: committedMeta,
+        totalCostAccrued: 42,
+        resourceLock: expect.objectContaining({
+          ownerId: publishWrite().ownerId,
+        }),
+      }),
+      mockUser.userId,
+    );
+  });
+
   test("classifies MAX_TAG_LIMIT_EXCEEDED as TagSpaceExhausted and still emits LeaseApprovedEvent", async () => {
-    const lease = generateSchemaData(PersistedMonitoredLeaseSchema, {
+    const lease = generatePublishableLease({
       status: "Active",
       userEmail: mockUser.email,
     });
@@ -605,7 +725,7 @@ describe("InnovationSandbox.publishLease()", () => {
   });
 
   test("classifies a generic SDK error as ApiError and still emits LeaseApprovedEvent", async () => {
-    const lease = generateSchemaData(PersistedMonitoredLeaseSchema, {
+    const lease = generatePublishableLease({
       status: "Active",
       userEmail: mockUser.email,
     });
