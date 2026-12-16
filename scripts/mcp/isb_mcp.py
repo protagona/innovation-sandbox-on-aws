@@ -164,6 +164,107 @@ class Deployment:
 
 
 # --------------------------------------------------------------------------- #
+# Files
+# --------------------------------------------------------------------------- #
+
+
+@contextlib.contextmanager
+def file_lock(path: Path):
+    """An exclusive lock across processes, held for the duration of the block."""
+    with open(path, "a+") as fh:
+        if sys.platform == "win32":
+            import msvcrt
+
+            while True:
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.2)
+            try:
+                yield
+            finally:
+                with contextlib.suppress(OSError):
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            yield  # released when the file closes
+
+
+# --------------------------------------------------------------------------- #
+# Proxy environment
+#
+# `uv run` and `uvx` stay alive as the parent of what they start, holding the uv
+# cache lock, which blocks `uv cache prune`. So uv only builds an environment
+# here, and `serve` runs that environment's Python directly.
+# --------------------------------------------------------------------------- #
+
+
+def proxy_env_dir() -> Path:
+    """Where the proxy is installed. Named for both pins, so a bump builds anew."""
+    if plugin_data := os.environ.get("PLUGIN_DATA"):
+        root = Path(plugin_data)
+    elif sys.platform == "win32":
+        root = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "innovation-sandbox" / "mcp"
+    else:
+        base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+        root = Path(base) / "innovation-sandbox" / "mcp"
+    version = PROXY_PACKAGE.partition("==")[2]
+    return root / f"proxy-{version}-py{PROXY_PYTHON}"
+
+
+def _env_python(env_dir: Path) -> Path:
+    if sys.platform == "win32":
+        return env_dir / "Scripts" / "python.exe"
+    return env_dir / "bin" / "python"
+
+
+def _imports_proxy(python: Path) -> bool:
+    try:
+        check = subprocess.run(
+            [str(python), "-c", "import mcp_proxy_for_aws.server"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+        )
+    except OSError:  # missing, or its base interpreter was removed
+        return False
+    return check.returncode == 0
+
+
+def ensure_proxy_env() -> Path:
+    """Returns the Python of an environment holding the proxy, building it if needed."""
+    env_dir = proxy_env_dir()
+    python = _env_python(env_dir)
+    complete = env_dir / ".complete"  # written only after a successful install
+    env_dir.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock(env_dir.with_name(env_dir.name + ".lock")):
+        if complete.is_file() and _imports_proxy(python):
+            return python
+        uv = shutil.which("uv")
+        if not uv:
+            raise IsbMcpError("uv not found; install uv: https://docs.astral.sh/uv/")
+        log(f"installing {PROXY_PACKAGE} into {env_dir}")
+        if env_dir.exists():
+            shutil.rmtree(env_dir)
+        for args in (
+            ["venv", "--no-project", "--python", PROXY_PYTHON, str(env_dir)],
+            # Copies, so that pruning the uv cache can't break the installed files.
+            ["pip", "install", "--link-mode", "copy", "--python", str(python), PROXY_PACKAGE],
+        ):
+            # stdout is the MCP channel, and the working directory may be a project
+            # whose uv configuration should not apply here.
+            result = subprocess.run(
+                [uv, *args], stdin=subprocess.DEVNULL, stdout=sys.stderr, cwd=env_dir.parent
+            )
+            if result.returncode:
+                raise IsbMcpError(f"uv {args[0]} failed; see the output above")
+        complete.touch()
+    return python
+
+
+# --------------------------------------------------------------------------- #
 # Token storage
 # --------------------------------------------------------------------------- #
 
@@ -219,26 +320,8 @@ class TokenStore:
         refreshing with the same token would invalidate each other.
         """
         self._ensure_dir()
-        with open(self._lock_path, "a+") as fh:
-            if sys.platform == "win32":
-                import msvcrt
-
-                while True:
-                    try:
-                        msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
-                        break
-                    except OSError:
-                        time.sleep(0.2)
-                try:
-                    yield
-                finally:
-                    with contextlib.suppress(OSError):
-                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                yield  # released when the file closes
+        with file_lock(self._lock_path):
+            yield
 
 
 # --------------------------------------------------------------------------- #
@@ -645,27 +728,15 @@ def run_proxy_in_process(dep: Deployment, session: SessionCredentials) -> int:
 def serve(dep: Deployment, store: TokenStore) -> int:
     if importlib.util.find_spec("mcp_proxy_for_aws") is None:
         if os.environ.get(IN_PROXY_ENV):
-            raise IsbMcpError(f"{PROXY_PACKAGE} is not importable in the uv environment") from None
-        # Sign in now, while the terminal is still ours; then re-run under uvx with
-        # the proxy installed. stdio carries over to the MCP client.
+            raise IsbMcpError(f"{PROXY_PACKAGE} is not importable in {proxy_env_dir()}") from None
+        # Sign in now, while the terminal is still ours; then re-run with the
+        # proxy installed. stdio carries over to the MCP client.
         ensure_signed_in(dep, store, timeout=SERVE_LOGIN_TIMEOUT_SECONDS, interactive=False)
-        uvx = shutil.which("uvx")
-        if not uvx:
-            raise IsbMcpError("uvx not found; install uv: https://docs.astral.sh/uv/") from None
-        cmd = [
-            uvx,
-            "--python",
-            PROXY_PYTHON,
-            "--from",
-            PROXY_PACKAGE,
-            "python",
-            str(Path(__file__).resolve()),
-            "serve",
-        ]
+        cmd = [str(ensure_proxy_env()), str(Path(__file__).resolve()), "serve"]
         env = {**os.environ, IN_PROXY_ENV: "1"}
         if sys.platform == "win32":
             return subprocess.call(cmd, env=env)
-        os.execvpe(cmd[0], cmd, env)
+        os.execve(cmd[0], cmd, env)
     return run_proxy_in_process(dep, SessionCredentials(dep, store))
 
 

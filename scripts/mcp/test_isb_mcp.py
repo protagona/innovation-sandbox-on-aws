@@ -537,5 +537,54 @@ class ProxySetupTest(unittest.TestCase):
             self.run_proxy(with_client_factory=False)
 
 
+class ProxyEnvTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.commands: list = []
+        self.importable = True
+        self.failing = ""
+        for patcher in (
+            mock.patch.dict(os.environ, {"PLUGIN_DATA": tmp.name}),
+            mock.patch.object(isb_mcp.shutil, "which", return_value="uv"),
+            mock.patch.object(isb_mcp.subprocess, "run", self.fake_run),
+            mock.patch.object(isb_mcp, "log"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def fake_run(self, cmd, **kwargs):
+        if cmd[0] != "uv":  # the import check
+            return subprocess.CompletedProcess(cmd, 0 if self.importable else 1)
+        self.commands.append(cmd[1])
+        if cmd[1] == "venv":
+            Path(cmd[-1]).mkdir()
+        return subprocess.CompletedProcess(cmd, 1 if cmd[1] == self.failing else 0)
+
+    def test_builds_once_then_reuses(self):
+        first = isb_mcp.ensure_proxy_env()
+        self.assertEqual(isb_mcp.ensure_proxy_env(), first)
+        self.assertEqual(self.commands, ["venv", "pip"])
+
+    def test_rebuilds_after_a_failed_install(self):
+        self.failing = "pip"
+        with self.assertRaisesRegex(isb_mcp.IsbMcpError, "uv pip failed"):
+            isb_mcp.ensure_proxy_env()
+        self.failing = ""
+        isb_mcp.ensure_proxy_env()
+        self.assertEqual(self.commands, ["venv", "pip"] * 2)
+
+    def test_rebuilds_when_the_proxy_no_longer_imports(self):
+        isb_mcp.ensure_proxy_env()
+        self.importable = False
+        isb_mcp.ensure_proxy_env()
+        self.assertEqual(self.commands, ["venv", "pip"] * 2)
+
+    def test_a_new_pin_gets_its_own_environment(self):
+        old = isb_mcp.proxy_env_dir()
+        with mock.patch.object(isb_mcp, "PROXY_PACKAGE", "mcp-proxy-for-aws==9.9.9"):
+            self.assertNotEqual(isb_mcp.proxy_env_dir(), old)
+
+
 if __name__ == "__main__":
     unittest.main()
