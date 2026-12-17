@@ -41,7 +41,7 @@ Sign-in lasts about a week. When it expires, the server signs in again on its ne
 ## Prerequisites
 
 - **Python 3.10+**
-- **[uv](https://docs.astral.sh/uv/getting-started/installation/)** — `serve` uses `uvx` to run
+- **[uv](https://docs.astral.sh/uv/getting-started/installation/)** — `serve` uses it to install
   [`mcp-proxy-for-aws`](https://github.com/aws/mcp-proxy-for-aws) in an isolated environment, so
   nothing is installed into your system Python. Install it with one of:
 
@@ -51,8 +51,13 @@ Sign-in lasts about a week. When it expires, the server signs in again on its ne
   powershell -c "irm https://astral.sh/uv/install.ps1 | iex"   # Windows
   ```
 
-  Check with `uvx --version`. The first `serve` downloads the proxy (a pinned version, set by
-  `PROXY_PACKAGE` in the script), which takes a few seconds; later starts reuse the cached copy.
+  Check with `uv --version`. The first `serve` installs the proxy (a pinned version, set by
+  `PROXY_PACKAGE` in the script), which takes a few seconds; later starts reuse it. No `uv`
+  process stays running, so `uv cache prune` isn't blocked by an open session.
+
+  The environment is in `~/.cache/innovation-sandbox/mcp/` (`%LOCALAPPDATA%\innovation-sandbox\mcp`
+  on Windows). The proxy's dependencies stay as first installed; delete that folder to install
+  them again, or to remove environments left by earlier versions.
 
 - An Innovation Sandbox deployment that includes the MCP app client, and an account with an ISB
   role (Admin, Manager, or User). Tools are filtered to your role.
@@ -140,13 +145,13 @@ server to sign in again.
 
 ## Troubleshooting
 
-| Symptom                                    | Fix                                                                                                                                                                                                                                                                      |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Cognito page shows `redirect_mismatch`     | The app client and `/config.json` disagree on the callback URL — usually the Data stack was deployed without the Compute stack. Redeploy Compute.                                                                                                                        |
-| `callback ports … are all in use`          | Other programs hold ports 29367–29369. Free one, or use `login --manual-callback`.                                                                                                                                                                                       |
-| Signed in as the wrong account             | Your browser reused an existing session. `logout`, then `login --manual-callback` and open the URL in a private window.                                                                                                                                                  |
-| `serve` fails with `no sign-in within 45s` | No browser opened (common over SSH), or sign-in took too long. Run `login --manual-callback` in a terminal, then restart the MCP server.                                                                                                                                 |
-| Tool calls fail with `sign-in expired`     | The refresh token expired or was revoked. Restart the MCP server to sign in again, or run `login` first.                                                                                                                                                                 |
-| `config.json has no CognitoMcp…`           | The deployment predates the MCP app client. Deploy the Data stack, then Compute.                                                                                                                                                                                         |
-| `uvx not found`                            | Install [uv](#prerequisites). If `uvx --version` works in your terminal but the MCP client still can't find it, the client was started with a shorter `PATH` (common for desktop apps on macOS). Add `"PATH"` with the directory from `which uvx` to the server's `env`. |
-| Tool calls return 403                      | Your ISB role doesn't allow that operation. `status` shows your role.                                                                                                                                                                                                    |
+| Symptom                                    | Fix                                                                                                                                                                                                                                                                    |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Cognito page shows `redirect_mismatch`     | The app client and `/config.json` disagree on the callback URL — usually the Data stack was deployed without the Compute stack. Redeploy Compute.                                                                                                                      |
+| `callback ports … are all in use`          | Other programs hold ports 29367–29369. Free one, or use `login --manual-callback`.                                                                                                                                                                                     |
+| Signed in as the wrong account             | Your browser reused an existing session. `logout`, then `login --manual-callback` and open the URL in a private window.                                                                                                                                                |
+| `serve` fails with `no sign-in within 45s` | No browser opened (common over SSH), or sign-in took too long. Run `login --manual-callback` in a terminal, then restart the MCP server.                                                                                                                               |
+| Tool calls fail with `sign-in expired`     | The refresh token expired or was revoked. Restart the MCP server to sign in again, or run `login` first.                                                                                                                                                               |
+| `config.json has no CognitoMcp…`           | The deployment predates the MCP app client. Deploy the Data stack, then Compute.                                                                                                                                                                                       |
+| `uv not found`                             | Install [uv](#prerequisites). If `uv --version` works in your terminal but the MCP client still can't find it, the client was started with a shorter `PATH` (common for desktop apps on macOS). Add `"PATH"` with the directory from `which uv` to the server's `env`. |
+| Tool calls return 403                      | Your ISB role doesn't allow that operation. `status` shows your role.                                                                                                                                                                                                  |
