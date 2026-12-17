@@ -24,6 +24,7 @@ import { AccountLifecycleManagementLambda } from "@amzn/innovation-sandbox-infra
 import { LeaseMonitoringLambda } from "@amzn/innovation-sandbox-infrastructure/components/account-management/lease-monitoring-lambda";
 import { TokenPollLambda } from "@amzn/innovation-sandbox-infrastructure/components/account-management/token-poll-lambda";
 import { EmailNotificationLambda } from "@amzn/innovation-sandbox-infrastructure/components/notification/email-notification";
+import { QuarantineAlert } from "@amzn/innovation-sandbox-infrastructure/components/notification/quarantine-alert";
 import { getIsbEventBusName } from "@amzn/innovation-sandbox-infrastructure/helpers/isb-events";
 import { getPermissionSetEventForwardingRoleArn } from "@amzn/innovation-sandbox-infrastructure/helpers/isb-roles";
 import { IsbComputeResources } from "@amzn/innovation-sandbox-infrastructure/isb-compute-resources";
@@ -186,5 +187,12 @@ export class IsbInternalCore {
       },
     );
     this.notificationIntegrationTopic = emailNotification.integrationTopic;
+
+    new QuarantineAlert(scope, "QuarantineAlert", {
+      isbEventBus: this.eventBus,
+      kmsKey: props.kmsKey,
+      namespace: props.namespace,
+      webAppUrl: props.webAppUrl,
+    });
   }
 }
